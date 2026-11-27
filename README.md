@@ -396,6 +396,8 @@ The PMO devices are available including the power limit entity.
 ### Consumption
 The smartbox API is only giving the hourly consumption from a start and an end period of time. You can't have real time consumption of a device and this consumption is always increasing.
 
+The counters are reported as the device serves them. The vendor app's power-monitor interpretation settings — `circuit_type` (consumption/generation) and the `reverse` sign switch, offered only on Elnur/GH power monitors — are not applied, so a meter configured that way reports raw values, which a template sensor can negate or reclassify.
+
 At every beginning of an hour, during around 15/20 minutes, the API do not provide data for the current hour. So we always ask for the last three hours and report the most recent counter in that window, so a missing hour cannot make the consumption drop.
 
 Every 15 minutes, we are updating data sensor with the most recent data. You are able to see the consumption directly into the history graph of the sensor.

@@ -62,7 +62,7 @@
 - Full-boost WiFi/ATC: BOOST availability at config 3 depends on the live `status.boost_modes_available` list in the app, while the integration's setup gate still shows BOOST whenever config is not unsupported. The parameter surfaces now follow the advertised modes (temp-and-time only), and runback carries its own temperature/duration; confirm the list's stability and the `/boost_mode` acceptance on a full-boost unit before deciding whether BOOST presence should follow it too.
 - Tevolve thermostat 28 NO_PROBES: the app's ON/OFF timer programme is withheld from HA because the heater profile catalogue cannot represent it. Model it only if a user needs the timer from HA.
 - Haverland WiFi `1D/47`: the corrected BOOST gate (absent only at config 1) and the `/boost_mode` fixed-time activation at config 3 are static-decoded; confirm on one unit.
-- PMO: reverse/generation sign and sample keys, and `pmo_system` configuration.
+- PMO: `pmo_system` configuration, plus a live reversed or generation meter to confirm the raw-counter behaviour (the app's `circuit_type`/`reverse` semantics are decoded in `docs/api-contract.md` §5.8 and deliberately not applied).
 - SETBACK activation path; EASY/RUNBACK live confirmation on a Tevolve unit.
 - Full-boost live acceptance of `/boost_mode` (2.54.2 decode and config-2 live path are recorded).
 - Quality-scale brands submission (logo assets and the `home-assistant/brands` entry) is postponed; the manifest keeps `"quality_scale": "custom"` until it lands.
