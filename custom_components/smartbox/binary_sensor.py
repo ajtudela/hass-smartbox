@@ -15,9 +15,13 @@ from homeassistant.components.binary_sensor import (  # type: ignore[attr-define
     BinarySensorEntity,
 )
 from homeassistant.const import EntityCategory
-from smartbox.device.profile import diagnostic_fields
+from smartbox.device.profile import controller_health_fields
 from smartbox.device.settings import pir_enabled
-from smartbox.device.storage import is_water_storage
+from smartbox.device.storage import (
+    WATER_FULLY_READY_LEVEL,
+    WATER_READY_LEVEL,
+    is_water_storage,
+)
 from smartbox.protocol.values import parse_number_or_none
 
 from .adapter import (
@@ -25,8 +29,15 @@ from .adapter import (
     SmartboxBoxAdapterEntity,
     SmartboxNodeAdapterEntity,
 )
-from .const import WATER_FULLY_READY_LEVEL, WATER_READY_LEVEL, SmartboxNodeType
+from .const import SmartboxNodeType
 from .entity_builder import EntityBuilder
+from .identity import (
+    extra_energy_indicator_available,
+    resistor_indicator_available,
+    true_radiant_indicator_available,
+    ventilation_indicator_available,
+    venting_indicator_available,
+)
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -105,23 +116,43 @@ def _build_node_binary_sensors(
         # the app (TevolvePIRHeaterController.getStatusIndicators).
         if pir_enabled(node.setup):
             entities.append(PirPresence(node, entry, runtime, fanout))
-    fields = diagnostic_fields(node.pid, node.node_type)
-    if "true_radiant_active" in fields:
+    if true_radiant_indicator_available(node):
         entities.append(TrueRadiantActive(node, entry, runtime, fanout))
+    fields = controller_health_fields(node.pid, node.node_type)
     if "power_fail_det" in fields:
         entities.append(PowerFailureDetection(node, entry, runtime, fanout))
     if node.node_type == SmartboxNodeType.ACM:
-        # Water storage replaces CHARGING with active/water-ready states.
-        if is_water_storage(node.pid):
-            entities.append(WaterReady(node, entry, runtime, fanout))
-            entities.append(WaterFullyReady(node, entry, runtime, fanout))
-        else:
-            entities.append(Charging(node, entry, runtime, fanout))
+        entities.extend(_storage_binary_sensors(node, entry, runtime, fanout))
     # The only low_batt consumer in the app is the thermostat card's battery
     # icon; heaters are mains-powered and no controller reads the field.
     if node.node_type == SmartboxNodeType.THM:
         entities.append(LowBattery(node, entry, runtime, fanout))
     return [(entities, False)] if entities else []
+
+
+def _storage_binary_sensors(
+    node: SmartboxNodeInfo,
+    entry: SmartboxConfigEntry,
+    runtime: SmartboxRuntime,
+    fanout: EngineChangeFanOut,
+) -> list[Entity]:
+    """Build the storage charge/water, E2 extra-energy and fan flags."""
+    entities: list[Entity] = []
+    # Water storage replaces CHARGING with active/water-ready states.
+    if is_water_storage(node.pid):
+        entities.append(WaterReady(node, entry, runtime, fanout))
+        entities.append(WaterFullyReady(node, entry, runtime, fanout))
+    else:
+        entities.append(Charging(node, entry, runtime, fanout))
+    if extra_energy_indicator_available(node):
+        entities.append(ExtraEnergyActive(node, entry, runtime, fanout))
+    if venting_indicator_available(node):
+        entities.append(Fan(node, entry, runtime, fanout))
+    if ventilation_indicator_available(node):
+        entities.append(Ventilation(node, entry, runtime, fanout))
+    if resistor_indicator_available(node):
+        entities.append(Resistor(node, entry, runtime, fanout))
+    return entities
 
 
 class Connected(SmartboxBoxAdapterEntity, BinarySensorEntity):
@@ -236,6 +267,50 @@ class Charging(SmartboxNodeBinarySensor):
     payload_key = "charging"
     _strict_true = True
     device_class = BinarySensorDeviceClass.BATTERY_CHARGING
+
+
+class ExtraEnergyActive(SmartboxNodeBinarySensor):
+    """The E2 storage controller's extra-energy usage indicator."""
+
+    _key = "extra_energy_active"
+    payload_key = "using_extra_nrg"
+    _strict_true = True
+    device_class = BinarySensorDeviceClass.RUNNING
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+
+class Fan(SmartboxNodeBinarySensor):
+    """The raw E2 fan flag (``status.venting``), not an app indicator."""
+
+    _key = "venting"
+    payload_key = "venting"
+    _strict_true = True
+    device_class = BinarySensorDeviceClass.RUNNING
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+
+class Ventilation(SmartboxNodeBinarySensor):
+    """The Helki storage fan or ventilation flap is running."""
+
+    _key = "ventilation"
+    payload_key = "ventilation"
+    _strict_true = True
+    device_class = BinarySensorDeviceClass.RUNNING
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+
+class Resistor(SmartboxNodeBinarySensor):
+    """The Helki storage controller's electric resistor is heating."""
+
+    _key = "resistor"
+    payload_key = "heating"
+    _strict_true = True
+    device_class = BinarySensorDeviceClass.RUNNING
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
 
 
 class _WaterLevelBinarySensor(SmartboxNodeBinarySensor):

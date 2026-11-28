@@ -1702,6 +1702,32 @@ def test_preset_mode_invalid_mode_bounded(caplog):
             },
             HVACAction.IDLE,
         ),
+        (
+            {
+                "status": {
+                    "mode": "auto",
+                    "on": True,
+                    "selected_temp": "off",
+                    "active": True,
+                },
+                "node_type": SmartboxNodeType.HTR_MOD,
+                "boost": False,
+            },
+            HVACAction.OFF,
+        ),
+        (
+            {
+                "status": {
+                    "mode": "auto",
+                    "on": True,
+                    "selected_temp": "off",
+                    "active": False,
+                },
+                "node_type": SmartboxNodeType.HTR_MOD,
+                "boost": True,
+            },
+            HVACAction.IDLE,
+        ),
     ],
 )
 def test_hvac_action(node_attributes, expected_action):
@@ -1717,6 +1743,47 @@ def test_hvac_action(node_attributes, expected_action):
     )
 
     assert heater.hvac_action == expected_action
+
+
+def test_elnur_storage_action_follows_the_controller_class():
+    """Elnur storage keeps the base ACTIVE indicator (active || heating)."""
+    heater = _entity_with_world(
+        {"mode": "auto", "heating": True, "charging": False, "units": "C"},
+        node_type=SmartboxNodeType.ACM,
+        pid="08140000",
+    )
+    assert heater.hvac_action == HVACAction.HEATING
+
+    heater = _entity_with_world(
+        {"mode": "auto", "heating": False, "charging": True, "units": "C"},
+        node_type=SmartboxNodeType.ACM,
+        pid="08140000",
+    )
+    assert heater.hvac_action == HVACAction.IDLE
+
+    # The E2 fan (25) has no ACTIVE indicator; venting drives FAN, and
+    # venting plus the resistor drives HEATING.
+    heater = _entity_with_world(
+        {"mode": "auto", "venting": True, "heating": False, "units": "C"},
+        node_type=SmartboxNodeType.ACM,
+        pid="08250000",
+    )
+    assert heater.hvac_action == HVACAction.FAN
+
+    heater = _entity_with_world(
+        {"mode": "auto", "venting": True, "heating": True, "units": "C"},
+        node_type=SmartboxNodeType.ACM,
+        pid="08250000",
+    )
+    assert heater.hvac_action == HVACAction.HEATING
+
+    # The app has no indicator for a resistor without venting on this class.
+    heater = _entity_with_world(
+        {"mode": "auto", "venting": False, "heating": True, "units": "C"},
+        node_type=SmartboxNodeType.ACM,
+        pid="08250000",
+    )
+    assert heater.hvac_action == HVACAction.IDLE
 
 
 def test_water_storage_action_is_idle_at_the_water_ready_level():
@@ -2631,6 +2698,29 @@ def test_htr_mod_manual_off_profile_reports_off_not_heating():
     assert entity.hvac_action == HVACAction.OFF
     assert entity.native_target_temperature is None
     assert entity.min_temp == 10.0
+
+
+def test_htr_mod_auto_off_slot_keeps_auto_mode():
+    """An AUTO off slot reports OFF as the action; the mode stays AUTO."""
+    entity = _entity_with_world(
+        {
+            "mode": "auto",
+            "on": True,
+            "selected_temp": "off",
+            "units": "C",
+            "comfort_temp": "20.0",
+            "eco_offset": "4.0",
+            "mtemp": "18.0",
+            "active": False,
+            "locked": False,
+        },
+        node_type="htr_mod",
+    )
+    entity._node.pid = "010A"
+    entity._node.get_model_code = lambda *_args: "0A"
+    assert entity.hvac_mode == HVACMode.AUTO
+    assert entity.hvac_action == HVACAction.OFF
+    assert entity.native_target_temperature is None
 
 
 async def test_classic_accumulator_turn_on_uses_heat():

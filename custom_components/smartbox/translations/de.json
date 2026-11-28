@@ -102,6 +102,18 @@
       },
       "power_fail_detection": {
         "name": "Netzausfallerkennung"
+      },
+      "extra_energy_active": {
+        "name": "Zusatzenergie aktiv"
+      },
+      "venting": {
+        "name": "Ventilator"
+      },
+      "ventilation": {
+        "name": "Lüftung"
+      },
+      "resistor": {
+        "name": "Heizwiderstand"
       }
     },
     "climate": {
@@ -160,6 +172,9 @@
       },
       "actual_duty_cycle": {
         "name": "Tatsächlicher Einschaltzyklus"
+      },
+      "power_level_limit": {
+        "name": "Leistungsstufenbegrenzung"
       }
     },
     "number": {

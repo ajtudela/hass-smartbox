@@ -56,7 +56,7 @@ If **Smartbox** does not appear yet, the catalog may still be updating. HACS use
 1. Open your Home Assistant configuration directory (where `configuration.yaml` lives).
 1. Create `custom_components/` if it does not exist.
 1. Copy the **whole** `custom_components/smartbox/` directory from this repository (or the release archive) into it, preserving `brand/`, `translations/`, `frontend/`, and the JSON/YAML files. The `frontend/` directory carries the bundled program card; the integration serves it automatically, so there is no separate Lovelace resource or HACS plugin to install.
-1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox==3.3.0rc1"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release candidate pairs with the published `smartbox` release candidate that carries the 3.3 device package.
+1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox==3.3.0rc2"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release candidate pairs with the published `smartbox` release candidate that carries the 3.3 device package.
 1. Restart Home Assistant
 1. Hard-refresh the browser (`Ctrl+Shift+R` / `Cmd+Shift+R`) after the restart or an upgrade, so the new frontend module is loaded.
 
@@ -163,7 +163,8 @@ Every heater also exposes the 'away' and 'boost' presets (boost where the device
 On `htr_mod` nodes, the climate entity also exposes the device's live
 `selected_temp` profile (`comfort`, `eco`, `ice` or `off`) as a read-only
 state attribute when the status carries it. This is the active profile; the
-Schedule sensor's state remains the programme's expected profile.
+target temperature and the Schedule sensor's state follow it when present,
+and fall back to the programme slot at the local time otherwise.
 
 ### Thermostats (climate)
 `thm` nodes are thermostats, not heaters: they are modelled as their own
@@ -356,17 +357,27 @@ Heaters the box reports as unreachable (node-level `sync_status: "lost"`) show a
 * Total consumption (energy, with recorder statistics import - see [Consumption](#consumption); heater and PMO nodes only)
 * Charge level (`acm` nodes; the Elnur stepped storage controller's 0–5 `charge_level` is scaled to 0–100)
 * Target charge (`acm` nodes); classic accumulators expose ON/OFF through `target_charge_per` 100/0.
+* Power level limit (Elnur E2 storage `20`/`25`; the app's read-only 1–255 setting, disabled by default)
 * Boost end time (timestamp)
-* Schedule (enum, per heater node): the state is the profile the programme asks for now; the `schedule` attribute holds the full week
+* Schedule (enum, per heater node): the state is the profile in effect now - the device's `selected_temp` when the status carries it, else the programme slot at the local time; the `schedule` attribute holds the full week
 * RTC clock drift (box-level, refreshed every 5 minutes; disabled by default)
 
 ### Binary sensor
 One box-level connectivity sensor. Each heater node also gets **window
 detection** as a diagnostic binary (the heater's inferred `window_open`
 status; the Window Mode switch only enables detection) and **charging** on
-`acm` nodes. Water storage heaters (product code `2A`) get
-**water ready** (50 %) and **water fully ready** (100 %) instead of charging,
-matching the app's water-storage card. **PIR presence** is created when the node's
+`acm` nodes. Elnur E2 storage (`20`/`25`/`2A`) also gets **extra energy active**
+from `using_extra_nrg`, the Elnur fan model (`25`) gets the raw **fan** flag
+(`status.venting`), Helki storage with the ventilation capability
+(`1C`/`2E`) gets **ventilation**, and Helki storage with the resistor
+capability gets **heating resistor**. **True radiant active** is offered where the
+controller advertises the capability. These optional flags are diagnostic and
+disabled by default. On the E2 fan model the climate action reports **Fan**
+while venting without the resistor and **Heating** when the resistor is also
+on. Water
+storage heaters (product code `2A`) get **water ready** (50 %) and
+**water fully ready** (100 %) instead of charging, matching the app's
+water-storage card. **PIR presence** is created when the node's
 setup enables it (`extra_options.pir_enabled`) and reads
 `french_rule_pir_state`; the generic `presence` panel-touch field is not used.
 **Low battery** (`low_batt`) is offered on thermostats, matching the app's
@@ -484,7 +495,7 @@ See the [Home Assistant logger docs] for how to view the actual logs. Please fil
 ## Development / live probing
 
 > [!IMPORTANT]
-> This release candidate pins `smartbox==3.3.0rc1`, so a fresh
+> This release candidate pins `smartbox==3.3.0rc2`, so a fresh
 > `uv sync --all-extras --dev` installs the published RC. To develop against
 > local library changes, run `tools/dev_install_library.sh` after syncing (it
 > installs `../smartbox` editable; override with `SMARTBOX_LIB=/path`).

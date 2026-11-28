@@ -51,7 +51,12 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
 )
 from homeassistant.util import dt as dt_util
-from smartbox.device.profile import controller_limits, diagnostic_fields, has_no_probes
+from smartbox.device.profile import (
+    controller_health_fields,
+    controller_limits,
+    has_no_probes,
+    is_htr_mod_controller,
+)
 from smartbox.device.storage import (
     is_elnur_stepped_storage,
     is_helki_storage,
@@ -77,7 +82,11 @@ from .const import (
     SmartboxNodeType,
 )
 from .entity_builder import EntityBuilder
-from .identity import charging_schedule_available, is_htr_mod_node
+from .identity import (
+    charging_schedule_available,
+    is_htr_mod_node,
+    power_level_limit_available,
+)
 from .mapping import (
     ProgDict,
     get_boost_end_datetime,
@@ -102,6 +111,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 HOURLY_SLOTS = 24
 HALF_HOURLY_SLOTS = 48
+# Device profile labels (selected_temp) to the sensor's programme labels.
+_DEVICE_PROFILE_LABELS = {"comfort": "comfort", "eco": "eco", "ice": "frost"}
 
 _MINUTES_PER_DAY = 24 * 60
 
@@ -236,7 +247,7 @@ def _diagnostic_telemetry_groups(
     fanout: EngineChangeFanOut,
 ) -> list[EntityGroup]:
     """Return the diagnostic telemetry group for supported controllers."""
-    fields = diagnostic_fields(node.pid, node.node_type)
+    fields = controller_health_fields(node.pid, node.node_type)
     if not fields:
         return []
     sensors = _diagnostic_telemetry_sensors(node, entry, runtime, fanout, fields)
@@ -278,12 +289,7 @@ def _build_node_sensors(
         groups.append(([DutyCycleSensor(node, entry, runtime, fanout)], False))
     groups.extend(_diagnostic_telemetry_groups(node, entry, runtime, fanout))
     if node.heater_node and node.node_type == SmartboxNodeType.ACM:
-        groups.append(([ChargeLevelSensor(node, entry, runtime, fanout)], False))
-        target = TargetChargeSensor(node, entry, runtime, fanout)
-        if charging_schedule_available(node):
-            # Water storage omits the charge days and valley slots.
-            runtime.services.charging.append(target)
-        groups.append(([target], False))
+        groups.extend(_storage_sensor_groups(node, entry, runtime, fanout))
     if node.heater_surface and node.boost_available:
         groups.append(([BoostEndTimeSensor(node, entry, runtime, fanout)], False))
     if node.heater_surface and not (
@@ -299,6 +305,26 @@ def _build_node_sensors(
         schedule = ScheduleSensor(node, entry, runtime, fanout)
         runtime.services.schedule.append(schedule)
         groups.append(([schedule], False))
+    return groups
+
+
+def _storage_sensor_groups(
+    node: SmartboxNodeInfo,
+    entry: SmartboxConfigEntry,
+    runtime: SmartboxRuntime,
+    fanout: EngineChangeFanOut,
+) -> list[EntityGroup]:
+    """Build the charge, target-charge and E2 power-limit sensors for acm."""
+    groups: list[EntityGroup] = [
+        ([ChargeLevelSensor(node, entry, runtime, fanout)], False)
+    ]
+    target = TargetChargeSensor(node, entry, runtime, fanout)
+    if charging_schedule_available(node):
+        # Water storage omits the charge days and valley slots.
+        runtime.services.charging.append(target)
+    groups.append(([target], False))
+    if power_level_limit_available(node):
+        groups.append(([PowerLevelLimitSensor(node, entry, runtime, fanout)], False))
     return groups
 
 
@@ -1039,6 +1065,37 @@ class TargetChargeSensor(SmartboxNodeSensorEntity):
         return attributes
 
 
+class PowerLevelLimitSensor(SmartboxNodeSensorEntity):
+    """The E2 storage controller's read-only power-level limit (1-255).
+
+    The app lists this as a non-editable setting on codes ``20``/``25``
+    (docs/api-contract.md §3.4); it is a setup fact, not live telemetry.
+    """
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_icon = "mdi:speedometer"
+
+    def __init__(
+        self,
+        node: SmartboxNodeInfo,
+        entry: SmartboxConfigEntry,
+        runtime: SmartboxRuntime,
+        fanout: EngineChangeFanOut,
+    ) -> None:
+        """Initialize the power-level-limit sensor."""
+        super().__init__(node, entry, runtime, fanout, "power_level_limit")
+
+    @property
+    def native_value(self) -> int:
+        """Return the stored setup value, falling back to the app's 1."""
+        state = self._node_state()
+        setup = state.setup if state is not None and state.setup else self._node.setup
+        value = parse_number_or_none(setup.get("power_level_limit"))
+        # The app's getSettingProperties default is 1 when the key is absent.
+        return int(value) if value is not None else 1
+
+
 _MINUTES_PER_DAY = 24 * 60
 
 
@@ -1120,10 +1177,12 @@ class BoostEndTimeSensor(SmartboxNodeSensorEntity):
 class ScheduleSensor(SmartboxNodeSensorEntity):
     """Smartbox heater schedule sensor.
 
-    The state is the profile the programme asks for right now
-    (frost/eco/comfort); the attributes hold the full day-keyed programme. The
-    heater executes the schedule itself - Home Assistant reads it from the
-    engine store and writes it with the ``smartbox.set_schedule`` service.
+    The state is the profile in effect now: the device's own
+    ``selected_temp`` when the status carries one, else the profile the
+    programme asks for at the current local time. The attributes hold the full
+    day-keyed programme. The heater executes the schedule itself - Home
+    Assistant reads it from the engine store and writes it with the
+    ``smartbox.set_schedule`` service.
     """
 
     device_class = SensorDeviceClass.ENUM
@@ -1199,7 +1258,23 @@ class ScheduleSensor(SmartboxNodeSensorEntity):
 
     @property
     def native_value(self) -> str | None:
-        """Return the profile the schedule asks for at the current local time."""
+        """Return the profile in effect now.
+
+        The device's ``selected_temp`` is the fact when the status carries one;
+        the programme slot at the local time is the fallback, used by plain htr
+        nodes and by statuses that lack the profile.
+        """
+        if is_htr_mod_controller(self._live_pid, self._node.node_type):
+            selected = self._status.get("selected_temp")
+            mapped = (
+                _DEVICE_PROFILE_LABELS.get(selected)
+                if isinstance(selected, str)
+                else None
+            )
+            if mapped is not None and mapped in self._profiles:
+                return mapped
+            if selected == "off" and "off" in self._profiles:
+                return "off"
         prog = self._prog
         if prog is None:
             return None

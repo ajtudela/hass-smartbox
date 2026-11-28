@@ -208,3 +208,49 @@ def test_unknown_reseller_with_args_is_constructed() -> None:
         basic_auth="creds",
         serial_id=99,
     )
+
+
+def test_device_semantics_symbols_used_by_the_adapter_resolve() -> None:
+    """The adapter's controller facts come from the pinned library surface."""
+    from smartbox.device.settings import (  # noqa: PLC0415
+        extra_energy_indicator_available,
+        power_level_limit_available,
+        resistor_indicator_available,
+        true_radiant_indicator_available,
+        venting_indicator_available,
+    )
+    from smartbox.device.storage import (  # noqa: PLC0415
+        WATER_READY_LEVEL,
+        StorageActivity,
+        storage_activity,
+    )
+
+    assert WATER_READY_LEVEL == 50
+    assert (
+        true_radiant_indicator_available(
+            "acm", "08140000", {"factory_options": {"true_radiant_available": True}}
+        )
+        is True
+    )
+    assert extra_energy_indicator_available("acm", "08200000", {}) is True
+    assert (
+        extra_energy_indicator_available(
+            "acm", "08250000", {"factory_options": {"model": 1}}
+        )
+        is True
+    )
+    assert venting_indicator_available("acm", "08250000") is True
+    assert venting_indicator_available("acm", "08200000") is False
+    assert power_level_limit_available("acm", "08200000") is True
+    assert power_level_limit_available("acm", "082A0000") is False
+    assert (
+        resistor_indicator_available(
+            "acm", "081C0000", {"factory_options": {"resistor_available": True}}
+        )
+        is True
+    )
+    assert resistor_indicator_available("acm", "081C0000", {}) is False
+    assert (
+        storage_activity("acm", "08140000", {"active": True}) is StorageActivity.ACTIVE
+    )
+    assert storage_activity("acm", "08250000", {"venting": True}) is StorageActivity.FAN

@@ -262,12 +262,44 @@ def test_thermostat_binary_sensor_gating() -> None:
 def test_storage_heater_binary_sensor_gating() -> None:
     node = _node("acm")
     node.status = {"french_rule_pir_state": False, "charging": True}
-    node.setup = {"extra_options": {"pir_enabled": True}}
+    node.setup = {
+        "extra_options": {"pir_enabled": True},
+        "factory_options": {"true_radiant_available": True},
+    }
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )
     classes = {type(entity).__name__ for entities, _ in groups for entity in entities}
-    assert classes == {"WindowDetection", "PirPresence", "Charging"}
+    assert classes == {
+        "Charging",
+        "PirPresence",
+        "TrueRadiantActive",
+        "WindowDetection",
+    }
+
+
+def test_helki_resistor_indicator_needs_the_capability() -> None:
+    """The Helki RESISTOR flag follows status.heating and the factory key."""
+    node = _node("acm")
+    node.pid = "081C0000"
+    node.status = {"heating": True}
+    node.setup = {"factory_options": {"resistor_available": True}}
+    groups = _build_node_binary_sensors(
+        node, MagicMock(), _runtime_for(node), NoopFanout()
+    )
+    entities = {
+        type(entity).__name__: entity for entities, _ in groups for entity in entities
+    }
+    assert entities["Resistor"].is_on is True
+    assert entities["Resistor"].entity_registry_enabled_default is False
+
+    node.setup = {"factory_options": {}}
+    groups = _build_node_binary_sensors(
+        node, MagicMock(), _runtime_for(node), NoopFanout()
+    )
+    assert "Resistor" not in {
+        type(entity).__name__ for entities, _ in groups for entity in entities
+    }
 
 
 def test_water_storage_gets_level_binaries_instead_of_charging() -> None:
@@ -282,7 +314,12 @@ def test_water_storage_gets_level_binaries_instead_of_charging() -> None:
     entities = {
         type(entity).__name__: entity for entities, _ in groups for entity in entities
     }
-    assert set(entities) == {"WindowDetection", "WaterReady", "WaterFullyReady"}
+    assert set(entities) == {
+        "ExtraEnergyActive",
+        "WaterFullyReady",
+        "WaterReady",
+        "WindowDetection",
+    }
     assert entities["WaterReady"].is_on is True
     assert entities["WaterFullyReady"].is_on is False
 

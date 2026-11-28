@@ -102,6 +102,18 @@
       },
       "power_fail_detection": {
         "name": "Detección de fallo de alimentación"
+      },
+      "extra_energy_active": {
+        "name": "Energía adicional activa"
+      },
+      "venting": {
+        "name": "Ventilador"
+      },
+      "ventilation": {
+        "name": "Ventilación"
+      },
+      "resistor": {
+        "name": "Resistencia de calefacción"
       }
     },
     "climate": {
@@ -160,6 +172,9 @@
       },
       "actual_duty_cycle": {
         "name": "Ciclo de trabajo real"
+      },
+      "power_level_limit": {
+        "name": "Límite de nivel de potencia"
       }
     },
     "number": {
