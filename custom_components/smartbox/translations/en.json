@@ -102,6 +102,18 @@
       },
       "power_fail_detection": {
         "name": "Power Failure Detection"
+      },
+      "extra_energy_active": {
+        "name": "Extra Energy Active"
+      },
+      "venting": {
+        "name": "Fan"
+      },
+      "ventilation": {
+        "name": "Ventilation"
+      },
+      "resistor": {
+        "name": "Heating resistor"
       }
     },
     "climate": {
@@ -160,6 +172,9 @@
       },
       "actual_duty_cycle": {
         "name": "Actual Duty Cycle"
+      },
+      "power_level_limit": {
+        "name": "Power Level Limit"
       }
     },
     "number": {

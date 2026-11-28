@@ -25,6 +25,9 @@
       },
       "thermostat_schedule": {
         "default": "mdi:calendar-clock"
+      },
+      "power_level_limit": {
+        "default": "mdi:speedometer"
       }
     },
     "binary_sensor": {
@@ -45,6 +48,18 @@
       },
       "window_detection": {
         "default": "mdi:window-open"
+      },
+      "extra_energy_active": {
+        "default": "mdi:lightning-bolt"
+      },
+      "venting": {
+        "default": "mdi:fan"
+      },
+      "ventilation": {
+        "default": "mdi:weather-windy"
+      },
+      "resistor": {
+        "default": "mdi:radiator"
       }
     },
     "select": {

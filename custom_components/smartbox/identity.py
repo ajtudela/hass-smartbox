@@ -76,14 +76,20 @@ __all__ = [
     "duty_limit_options",
     "duty_limit_value",
     "easy_available",
+    "extra_energy_indicator_available",
     "max_temp_limit_available",
     "node_facts",
     "node_power_limit_available",
+    "power_level_limit_available",
     "priority_available",
     "prog_temps_available",
+    "resistor_indicator_available",
     "runback_available",
     "storage_lock_available",
     "true_radiant_available",
+    "true_radiant_indicator_available",
+    "ventilation_indicator_available",
+    "venting_indicator_available",
     "window_mode_available",
 ]
 
@@ -688,6 +694,42 @@ def true_radiant_available(node: SmartboxNodeInfo) -> bool:
 def away_offset_available(node: SmartboxNodeInfo) -> bool:
     """Is the away offset configurable on this node."""
     return _settings.away_offset_available(node.node_type, node.pid, node.setup)
+
+
+def true_radiant_indicator_available(node: SmartboxNodeInfo) -> bool:
+    """Is the base heater ``true_radiant_active`` indicator exposed."""
+    return _settings.true_radiant_indicator_available(
+        node.node_type, node.pid, node.setup
+    )
+
+
+def extra_energy_indicator_available(node: SmartboxNodeInfo) -> bool:
+    """Is the E2 ``using_extra_nrg`` status indicator exposed."""
+    return _settings.extra_energy_indicator_available(
+        node.node_type, node.pid, node.setup
+    )
+
+
+def venting_indicator_available(node: SmartboxNodeInfo) -> bool:
+    """Is the Elnur E2 fan's ``venting`` status indicator exposed."""
+    return _settings.venting_indicator_available(node.node_type, node.pid)
+
+
+def ventilation_indicator_available(node: SmartboxNodeInfo) -> bool:
+    """Is the Helki storage ``ventilation`` status indicator exposed."""
+    return _settings.ventilation_indicator_available(
+        node.node_type, node.pid, node.setup
+    )
+
+
+def power_level_limit_available(node: SmartboxNodeInfo) -> bool:
+    """Is the E2 read-only ``setup.power_level_limit`` setting exposed."""
+    return _settings.power_level_limit_available(node.node_type, node.pid)
+
+
+def resistor_indicator_available(node: SmartboxNodeInfo) -> bool:
+    """Is the Helki storage ``heating`` resistor status indicator exposed."""
+    return _settings.resistor_indicator_available(node.node_type, node.pid, node.setup)
 
 
 def is_htr_mod_node(node: SmartboxNodeInfo, model_code: str | None = None) -> bool:

@@ -1,5 +1,33 @@
 # Changelog
 
+## 3.3.0-rc.2 (2026-11-28)
+
+### Compatibility notes
+
+- Pins `smartbox==3.3.0rc2`. The library owns the new controller facts:
+  `ProductCode.fan`/`power_level_limit`, `SetupView.elnur_model`,
+  `StorageActivity`/`storage_activity()`, the base-indicator predicate and
+  the E2/Helki indicator/setting gates. The adapter consumes them; the
+  controller-specific logic is no longer in `identity.py` or `mapping.py`.
+- `diagnostic_fields()` is renamed to `controller_health_fields()` and no
+  longer covers `true_radiant_active`; the adapter uses
+  `settings.true_radiant_indicator_available()`. The app includes the
+  indicator whenever `status.true_radiant_active` is present; the integration
+  uses `factory_options.true_radiant_available` as a static entity-presence
+  proxy because discovery status is not an entity gate. A unit that does not
+  advertise the capability loses the optional disabled entity; its registry
+  entry can be removed from the entity registry.
+
+### Added
+
+- Elnur storage controller indicators decoded from the vendor app: the E2 `using_extra_nrg` flag as **Extra Energy Active** (`20`/`25`/`2A`), the raw E2 `venting` fan flag as **Fan** (`25`), the Helki storage fan/fanless `ventilation` flag as **Ventilation** (`1C`/`2E` with `ventilation_available`), the Helki storage `heating` resistor flag as **Heating resistor** (`1C`/`2E` with `resistor_available`), and the E2 read-only `setup.power_level_limit` as **Power Level Limit** (`20`/`25`, defaulting to the app's 1 when absent). **True Radiant Active** now also exists on `acm` nodes where the controller advertises the capability. These optional flags are all diagnostic and disabled by default.
+
+### Fixed
+
+- Storage climate action follows the controller class: Elnur `14`/`20` use the base `ACTIVE` indicator (`active` or `heating`); the Elnur `25` fan maps `venting && !heating` to **Fan** and `venting && heating` to **Heating**, matching the app's FAN/FAN_AND_RESISTOR pair, so a fan-only delivery is no longer Idle; Helki storage (`1C`/`2E`) keeps `charging` as its only activity indicator. Water storage (`2A`) keeps its water-ready rule. Previously every non-water `acm` was treated as Helki storage, so an Elnur heater that was heating while not charging showed Idle.
+
+- htr_mod AUTO now reports the device's own `selected_temp` profile for the climate target and the schedule sensor state, falling back to the programme slot when the status lacks a usable profile (the vendor app inherits the programme-based `getAutoModeTemp`). An AUTO OFF slot reports `OFF` as the action while the mode stays `AUTO`.
+
 ## 3.3.0-rc.1 (2026-11-26)
 
 ### Compatibility notes

@@ -17,10 +17,6 @@ class SmartboxNodeType(StrEnum):
     PMO = "pmo"
 
 
-# Water-storage telemetry levels (docs/api-contract.md §3.4).
-WATER_READY_LEVEL = 50
-WATER_FULLY_READY_LEVEL = 100
-
 ATTR_DURATION = "duration"
 SERVICE_SET_BOOST_PARAMS = "set_boost_params"
 SERVICE_SET_BOOST_MODE = "set_boost_mode"

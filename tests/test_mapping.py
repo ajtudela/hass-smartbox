@@ -23,6 +23,7 @@ from homeassistant.components.climate import (
 from homeassistant.const import UnitOfTemperature
 from homeassistant.util import dt as dt_util
 import pytest
+from smartbox.device.storage import StorageActivity
 
 from custom_components.smartbox.const import (
     PRESET_FROST,
@@ -36,7 +37,7 @@ from custom_components.smartbox.mapping import (
     ModeWrite,
     SetpointWrite,
     _warn_unknown,
-    acm_active,
+    acm_activity,
     get_boost_end_datetime,
     get_current_prog_profile,
     get_hvac_mode,
@@ -54,14 +55,15 @@ from custom_components.smartbox.mapping import (
 # --- storage active semantics ---
 
 
-def test_acm_active_uses_the_water_ready_level_for_water_storage():
-    """Water storage at 50% is ready, not active (docs/api-contract.md §3.4)."""
-    assert acm_active({"charging": True, "charge_level": 40}, "082A0000") is True
-    assert acm_active({"charging": True, "charge_level": 50}, "082A0000") is False
-    assert acm_active({"charging": False, "charge_level": 40}, "082A0000") is False
-    assert acm_active({"charging": 1, "charge_level": 40}, "082A0000") is False
-    # Other storage controllers keep raw charging, including at 50%.
-    assert acm_active({"charging": True, "charge_level": 50}, "081C0000") is True
+def test_acm_activity_maps_the_library_result():
+    """The adapter exposes the neutral activity; controller rules live in the library."""
+    assert acm_activity({"active": True}, "08140000") is StorageActivity.ACTIVE
+    assert acm_activity({"active": False}, "08140000") is StorageActivity.IDLE
+    assert acm_activity({"charging": True}, "081C0000") is StorageActivity.ACTIVE
+    assert (
+        acm_activity({"venting": True, "heating": False}, "08250000")
+        is StorageActivity.FAN
+    )
 
 
 # --- temperature_write ---
@@ -823,8 +825,44 @@ def test_get_target_temperature_returns_none_for_malformed_numbers():
     )
 
 
-def test_htr_mod_auto_target_comes_from_the_programme(monkeypatch):
-    """AUTO reads the current slot's profile, as getAutoModeTemp does."""
+def test_htr_mod_auto_target_prefers_the_device_profile(monkeypatch):
+    """AUTO reports the device's selected_temp profile when it has one."""
+    monkeypatch.setattr(
+        "custom_components.smartbox.mapping.dt_util.now",
+        lambda: datetime(2026, 11, 23, 5, 0, tzinfo=UTC),  # Monday, slot 5
+    )
+    status = {
+        "mode": "auto",
+        "on": True,
+        "comfort_temp": "21.0",
+        "eco_offset": "4.0",
+        "ice_temp": "7.0",
+        "selected_temp": "comfort",
+    }
+    # The programme says eco, the device says comfort: the device wins.
+    assert get_target_temperature("htr_mod", status, {"1": [2] * 24}) == 21.0
+    assert (
+        get_target_temperature(
+            "htr_mod", {**status, "selected_temp": "eco"}, {"1": [3] * 24}
+        )
+        == 17.0
+    )
+    assert (
+        get_target_temperature(
+            "htr_mod", {**status, "selected_temp": "ice"}, {"1": [3] * 24}
+        )
+        == 7.0
+    )
+    assert (
+        get_target_temperature(
+            "htr_mod", {**status, "selected_temp": "off"}, {"1": [3] * 24}
+        )
+        is None
+    )
+
+
+def test_htr_mod_auto_target_falls_back_to_the_programme(monkeypatch):
+    """Without selected_temp AUTO reads the slot, the app's getAutoModeTemp."""
     monkeypatch.setattr(
         "custom_components.smartbox.mapping.dt_util.now",
         lambda: datetime(2026, 11, 23, 5, 0, tzinfo=UTC),  # Monday, slot 5
@@ -840,6 +878,22 @@ def test_htr_mod_auto_target_comes_from_the_programme(monkeypatch):
     assert get_target_temperature("htr_mod", status, {"1": [2] * 24}) == 17.0
     assert get_target_temperature("htr_mod", status, {"1": [1] * 24}) == 7.0
     assert get_target_temperature("htr_mod", status, {"1": [0] * 24}) is None
+    # An unmodelled label falls back too; the device keeps working.
+    bogus = {**status, "selected_temp": "bogus"}
+    assert get_target_temperature("htr_mod", bogus, {"1": [3] * 24}) == 21.0
+
+
+def test_htr_mod_manual_unexpected_profile_still_reports():
+    """Outside AUTO an unmodelled selected_temp is a malformed state."""
+    status = {
+        "mode": "manual",
+        "on": True,
+        "selected_temp": "bogus",
+        "comfort_temp": "21.0",
+        "eco_offset": "4.0",
+    }
+    with pytest.raises(KeyError, match="selected_temp"):
+        get_target_temperature("htr_mod", status)
 
 
 def test_htr_mod_manual_off_profile_is_off_and_accepts_a_setpoint():

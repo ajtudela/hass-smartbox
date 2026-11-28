@@ -38,7 +38,7 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
 from smartbox.device.profile import HtrModPolicy, htr_mod_policy, is_htr_mod_node
-from smartbox.device.storage import is_water_storage
+from smartbox.device.storage import StorageActivity, storage_activity
 from smartbox.protocol.values import bounded_repr, parse_number_or_none
 
 from .const import (
@@ -46,7 +46,6 @@ from .const import (
     PRESET_FROST,
     PRESET_SCHEDULE,
     PRESET_SELF_LEARN,
-    WATER_READY_LEVEL,
     SmartboxNodeType,
 )
 
@@ -233,21 +232,31 @@ def _htr_mod_profile_temperature(status: dict[str, Any], profile: str) -> float 
 
 
 def _get_htr_mod_target(status: dict[str, Any], prog: ProgDict | None) -> float | None:
-    """Return the htr_mod target without the generic off check."""
+    """Return the htr_mod target without the generic off check.
+
+    The device's own ``selected_temp`` profile wins when the status carries a
+    usable one: the heater knows which phase it is running. The programme slot
+    at the local time is the fallback, which is also the vendor app's behaviour
+    (``HeatingNodeController.getAutoModeTemp`` inherits the programme lookup),
+    and the only source for statuses without the profile.
+    """
     if status.get("mode") == "off" or status.get("on", True) is False:
+        return None
+    selected = status.get("selected_temp")
+    if selected in ("comfort", "eco", "ice"):
+        return _htr_mod_profile_temperature(status, selected)
+    if selected == "off":
         return None
     if status.get("mode") == "auto" and prog is not None:
         index = get_current_prog_profile(prog, dt_util.now())
         if index is not None:
             names = ("off", "ice", "eco", "comfort")
             if 0 <= index < len(names):
+                if selected is not None:
+                    warn_unknown_once("selected_temp", selected)
                 return _htr_mod_profile_temperature(status, names[index])
-    check_status_key("selected_temp", SmartboxNodeType.HTR_MOD, status)
-    selected = status["selected_temp"]
-    if selected == "off":
-        return None
-    if selected in ("comfort", "eco", "ice"):
-        return _htr_mod_profile_temperature(status, selected)
+    if selected is None:
+        check_status_key("selected_temp", SmartboxNodeType.HTR_MOD, status)
     msg = (
         f"Unexpected 'selected_temp' value {bounded_repr(selected)}"
         f" found for {SmartboxNodeType.HTR_MOD} - please report to"
@@ -275,9 +284,10 @@ def get_target_temperature(
 
     None when the node is off, matching the official app. The wire keeps the
     stale previous-mode value, so the off check mirrors ``get_hvac_mode``
-    instead of trusting ``stemp`` / ``selected_temp``. htr_mod in AUTO derives
-    the target from the current programme slot, as the app's
-    ``getAutoModeTemp`` does.
+    instead of trusting ``stemp`` / ``selected_temp``. htr_mod reports the
+    device's own ``selected_temp`` profile and falls back to the current
+    programme slot (the app's ``getAutoModeTemp`` path) when the status lacks
+    it.
     """
     if _is_htr_mod(node_type, model_code):
         return _get_htr_mod_target(status, prog)
@@ -476,18 +486,9 @@ def temperature_write(
     return SetpointWrite(units=status["units"])
 
 
-def acm_active(status: Mapping[str, Any], pid: str | None) -> bool:
-    """Whether a storage heater is actively heating.
-
-    Water storage (product code ``2A``) replaces the CHARGING indicator with
-    ACTIVE = ``charging && charge_level != 50``; 50 is the water-ready level
-    and 100 is fully ready (docs/api-contract.md §3.4).
-    """
-    if status.get("charging") is not True:
-        return False
-    if is_water_storage(pid):
-        return parse_number_or_none(status.get("charge_level")) != WATER_READY_LEVEL
-    return True
+def acm_activity(status: Mapping[str, Any], pid: str | None) -> StorageActivity | None:
+    """Return the neutral storage activity; controller rules live in the library."""
+    return storage_activity(SmartboxNodeType.ACM, pid, status)
 
 
 def get_hvac_mode(node_type: str, status: dict[str, Any]) -> HVACMode | None:

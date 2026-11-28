@@ -37,7 +37,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from smartbox.device.capabilities import check_boost_mode
 from smartbox.device.modes import boost_uses_legacy_path
 from smartbox.device.profile import HtrModPolicy, has_no_probes, htr_mod_policy
-from smartbox.device.storage import classic_accumulator
+from smartbox.device.storage import StorageActivity, classic_accumulator
 from smartbox.protocol.values import is_lost, normalize_prog, parse_number_or_none
 from smartbox.protocol.writes import VALID_BOOST_MODES
 
@@ -70,7 +70,7 @@ from .identity import (
 from .mapping import (
     AutoOverrideWrite,
     HtrModWrite,
-    acm_active,
+    acm_activity,
     check_status_key,
     get_boost_end_datetime,
     get_hvac_mode,
@@ -318,8 +318,9 @@ class SmartboxHeater(SmartboxNodeAdapterEntity, ClimateEntity):
         target = get_target_temperature(
             self._node.node_type, self._status, prog, model_code=self._model_code()
         )
-        # In AUTO the target comes from the programme and may be ICE (7 C),
-        # below the manual comfort/eco union; do not clamp it to that profile.
+        # In AUTO the target follows the device profile or the programme
+        # fallback and may be ICE (7 C), below the manual comfort/eco union;
+        # do not clamp it to that profile.
         if self._is_htr_mod() and self._status.get("mode") == "auto":
             return target
         limits = self._htr_mod_status_limits()
@@ -507,14 +508,19 @@ class SmartboxHeater(SmartboxNodeAdapterEntity, ClimateEntity):
         if self._lost or self._status_blank:
             return None
         if node_type == SmartboxNodeType.ACM:
-            if acm_active(status, self._live_pid):
+            activity = acm_activity(status, self._live_pid)
+            if activity is StorageActivity.ACTIVE:
                 return HVACAction.HEATING
+            if activity is StorageActivity.FAN:
+                return HVACAction.FAN
         elif (
             self._is_htr_mod()
-            and status.get("mode") == "manual"
             and status.get("selected_temp") == "off"
             and not self._boost
         ):
+            # The device's current profile is off, in manual or in an AUTO slot;
+            # the mode still describes the request (manual/auto), the action the
+            # current phase.
             return HVACAction.OFF
         elif status.get("active"):
             return HVACAction.HEATING

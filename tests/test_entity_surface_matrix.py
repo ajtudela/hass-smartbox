@@ -79,6 +79,16 @@ DIAGNOSTIC_TELEMETRY = {
     "power_pcb_temperature",
     "true_radiant_active",
 }
+HEALTH_TELEMETRY = DIAGNOSTIC_TELEMETRY - {"true_radiant_active"}
+# Flags omitted from the attribute/state snapshots but still asserted by the
+# surface matrix. They are diagnostics, not part of a family's control surface.
+SNAPSHOT_TELEMETRY = DIAGNOSTIC_TELEMETRY | {
+    "extra_energy_active",
+    "power_level_limit",
+    "resistor",
+    "ventilation",
+    "venting",
+}
 
 
 def _matrix_key(entity, node) -> str:
@@ -313,7 +323,7 @@ def _attributes(node: SmartboxNodeInfo) -> dict[str, dict[str, object]]:
         for entities, _ in builder(node, entry, runtime, fanout):
             for entity in entities:
                 key = _matrix_key(entity, node)
-                if key in DIAGNOSTIC_TELEMETRY:
+                if key in SNAPSHOT_TELEMETRY:
                     continue
                 snapshot[f"{domain}.{key}"] = _entity_spec(domain, entity)
     return snapshot
@@ -348,7 +358,7 @@ def _states(node: SmartboxNodeInfo) -> dict[str, object]:  # noqa: C901
     for domain, builder in PLATFORMS:
         for entities, _ in builder(node, entry, runtime, fanout):
             for entity in entities:
-                if _matrix_key(entity, node) in DIAGNOSTIC_TELEMETRY:
+                if _matrix_key(entity, node) in SNAPSHOT_TELEMETRY:
                     continue
                 name = f"{domain}.{_matrix_key(entity, node)}"
                 if domain == "climate":
@@ -741,6 +751,7 @@ CASES = [
             ],
             "select": ["lock_mode"],
             "binary_sensor": [
+                "extra_energy_active",
                 "water_fully_ready",
                 "water_ready",
                 "window_detection",
@@ -779,6 +790,7 @@ CASES = [
             ],
             "select": ["lock_mode", "priority"],
             "binary_sensor": [
+                "extra_energy_active",
                 "water_fully_ready",
                 "water_ready",
                 "window_detection",
@@ -3545,26 +3557,154 @@ def _diagnostic_keys(node: SmartboxNodeInfo) -> set[str]:
 
 
 def test_diagnostic_telemetry_follows_the_controller_family():
-    """Base relay, TRIAC module and WiFi heater expose different telemetry."""
+    """Base relay, TRIAC module and WiFi heater expose different health fields."""
     base = _node("htr", "04020000", "1.9", {}, {"units": "C"})
-    assert _diagnostic_keys(base) == {
-        "error_code",
-        "pcb_temperature",
-        "true_radiant_active",
-    }
+    assert _diagnostic_keys(base) == {"error_code", "pcb_temperature"}
     module = _node("htr_mod", "010A0000", "1.8", {}, {"units": "C"})
-    assert _diagnostic_keys(module) == {
-        "actual_duty_cycle",
-        "error_code",
-        "pcb_temperature",
-        "power_pcb_temperature",
-        "true_radiant_active",
-    }
+    assert _diagnostic_keys(module) == HEALTH_TELEMETRY - {"power_fail_detection"}
     wifi = _node("htr", "01320000", "1.8", {}, {"units": "C"})
-    assert _diagnostic_keys(wifi) == DIAGNOSTIC_TELEMETRY
+    assert _diagnostic_keys(wifi) == HEALTH_TELEMETRY
     assert (
         _diagnostic_keys(_node("thm", "01280000", "1.9", {}, {"units": "C"})) == set()
     )
     assert (
         _diagnostic_keys(_node("acm", "081C0000", "1.9", {}, {"units": "C"})) == set()
+    )
+
+    capable = _node(
+        "acm",
+        "08140000",
+        "1.9",
+        {"factory_options": {"true_radiant_available": True}},
+        {"units": "C"},
+    )
+    assert _diagnostic_keys(capable) == {"true_radiant_active"}
+
+
+def test_e2_storage_indicators_and_power_level_limit():
+    """E2 adds extra-energy, fan venting and the read-only power limit.
+
+    Decoded 2.54.2: ElnurE2StorageHeaterController.getStatusIndicators adds
+    E2_USAGE from status.using_extra_nrg; ElnurE2StorageHeaterFanController
+    (code 25) adds FAN/FAN_AND_RESISTOR from status.venting; both list the
+    read-only setup.power_level_limit (1-255) in getSettings. The base Elnur
+    storage (14) and water (2A) do not list that setting.
+    """
+
+    def keys(node):
+        runtime = _runtime(node)
+        entry = MagicMock()
+        entry.entry_id = "entry"
+        entry.options = {}
+        fanout = NoopFanout()
+        return {
+            _matrix_key(entity, node): entity
+            for builder in (_build_node_sensors, _build_node_binary_sensors)
+            for group, _ in builder(node, entry, runtime, fanout)
+            for entity in group
+        }
+
+    e2 = _node(
+        "acm",
+        "08200000",
+        "1.9",
+        {"units": "C", "power_level_limit": 120, "factory_options": {"model": 2}},
+        {"units": "C", "using_extra_nrg": True},
+    )
+    e2_entities = keys(e2)
+    assert "extra_energy_active" in e2_entities
+    assert "venting" not in e2_entities
+    assert e2_entities["power_level_limit"].native_value == 120
+    assert e2_entities["extra_energy_active"].is_on is True
+    assert e2_entities["extra_energy_active"].entity_registry_enabled_default is False
+    assert e2_entities["power_level_limit"].entity_registry_enabled_default is False
+
+    fan = _node(
+        "acm",
+        "08250000",
+        "1.9",
+        {"units": "C", "power_level_limit": 80, "factory_options": {"model": 2}},
+        {"units": "C", "using_extra_nrg": False, "venting": True, "heating": True},
+    )
+    fan_entities = keys(fan)
+    assert fan_entities["venting"].is_on is True
+    assert fan_entities["venting"].entity_registry_enabled_default is False
+    assert fan_entities["extra_energy_active"].is_on is False
+    assert fan_entities["power_level_limit"].native_value == 80
+
+    base = _node("acm", "08140000", "1.9", {"units": "C"}, {"units": "C"})
+    base_entities = keys(base)
+    assert "extra_energy_active" not in base_entities
+    assert "venting" not in base_entities
+    assert "power_level_limit" not in base_entities
+
+    water = _node("acm", "082A0000", "1.9", {"units": "C"}, {"units": "C"})
+    water_entities = keys(water)
+    assert "extra_energy_active" in water_entities
+    assert "power_level_limit" not in water_entities
+
+    # The app hides E2_USAGE for the PRO model.
+    pro = _node(
+        "acm",
+        "08200000",
+        "1.9",
+        {"units": "C", "factory_options": {"model": 1}},
+        {"units": "C"},
+    )
+    assert "extra_energy_active" not in keys(pro)
+
+    # ElnurE2StorageHeaterFanController sets E2_USAGE unconditionally.
+    pro_fan = _node(
+        "acm",
+        "08250000",
+        "1.9",
+        {"units": "C", "factory_options": {"model": 1}},
+        {"units": "C"},
+    )
+    assert "extra_energy_active" in keys(pro_fan)
+
+    default_limit = _node(
+        "acm",
+        "08200000",
+        "1.9",
+        {"units": "C", "factory_options": {"model": 2}},
+        {"units": "C"},
+    )
+    assert keys(default_limit)["power_level_limit"].native_value == 1
+
+    helki = _node(
+        "acm",
+        "081C0000",
+        "1.9",
+        {
+            "units": "C",
+            "factory_options": {
+                "ventilation_available": True,
+                "ventilation_type": 1,
+                "resistor_available": True,
+            },
+        },
+        {"units": "C", "ventilation": True, "heating": True},
+    )
+    helki_entities = keys(helki)
+    assert helki_entities["ventilation"].is_on is True
+    assert helki_entities["ventilation"].entity_registry_enabled_default is False
+    assert helki_entities["resistor"].is_on is True
+    assert helki_entities["resistor"].entity_registry_enabled_default is False
+    assert "venting" not in helki_entities
+
+    no_resistor = _node("acm", "081C0000", "1.9", {"units": "C"}, {"units": "C"})
+    assert "resistor" not in keys(no_resistor)
+
+    radiant = _node(
+        "acm",
+        "08140000",
+        "1.9",
+        {"factory_options": {"true_radiant_available": True}},
+        {"units": "C", "true_radiant_active": True},
+    )
+    radiant_entities = keys(radiant)
+    assert radiant_entities["true_radiant_active"].is_on is True
+    assert (
+        radiant_entities["true_radiant_active"].entity_registry_enabled_default is False
     )

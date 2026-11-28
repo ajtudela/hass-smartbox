@@ -2310,3 +2310,69 @@ async def test_set_schedule_resolution_api_error_keys(
         )
     assert err.value.translation_key == translation_key
     assert err.value.translation_placeholders["entity_id"] == entity_id
+
+
+@pytest.mark.parametrize(
+    ("selected", "expected"),
+    [("comfort", "comfort"), ("eco", "eco"), ("ice", "frost"), ("off", "off")],
+)
+def test_schedule_state_reports_the_device_profile(monkeypatch, selected, expected):
+    """The device's selected_temp is the state when the status carries it."""
+    monkeypatch.setattr(
+        sensor_mod.dt_util,
+        "now",
+        lambda: datetime(2026, 11, 23, 5, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE),
+    )
+    sensor = object.__new__(ScheduleSensor)
+    sensor._node = SimpleNamespace(
+        node_type=SmartboxNodeType.HTR_MOD, pid="010A", version={}, setup={}
+    )
+    sensor._node_state = lambda: NodeState(
+        status={"selected_temp": selected}, prog={"1": [2] * 24}
+    )
+    sensor._profiles = ("off", "frost", "eco", "comfort")
+    sensor._attr_options = list(sensor._profiles)
+    sensor._unsub_boundary = None
+    assert sensor.native_value == expected
+
+
+@pytest.mark.parametrize("selected", [None, "bogus"])
+def test_schedule_state_falls_back_to_the_programme(monkeypatch, selected):
+    """Without a usable device profile the programme slot at now is the state."""
+    monkeypatch.setattr(
+        sensor_mod.dt_util,
+        "now",
+        lambda: datetime(2026, 11, 23, 5, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE),
+    )
+    sensor = object.__new__(ScheduleSensor)
+    sensor._node = SimpleNamespace(
+        node_type=SmartboxNodeType.HTR_MOD, pid="010A", version={}, setup={}
+    )
+    status = {} if selected is None else {"selected_temp": selected}
+    sensor._node_state = lambda: NodeState(status=status, prog={"1": [3] * 24})
+    sensor._profiles = ("off", "frost", "eco", "comfort")
+    sensor._attr_options = list(sensor._profiles)
+    sensor._unsub_boundary = None
+    assert sensor.native_value == "comfort"
+
+
+def test_schedule_state_uses_the_reviewed_htr_mod_code_on_an_htr_wire(
+    monkeypatch,
+):
+    """A reviewed 0A code is htr_mod surface even when discovered as htr."""
+    monkeypatch.setattr(
+        sensor_mod.dt_util,
+        "now",
+        lambda: datetime(2026, 11, 23, 5, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE),
+    )
+    sensor = object.__new__(ScheduleSensor)
+    sensor._node = SimpleNamespace(
+        node_type="htr", pid="010A0000", version={}, setup={}
+    )
+    sensor._node_state = lambda: NodeState(
+        status={"selected_temp": "eco"}, prog={"1": [3] * 24}
+    )
+    sensor._profiles = ("off", "frost", "eco", "comfort")
+    sensor._attr_options = list(sensor._profiles)
+    sensor._unsub_boundary = None
+    assert sensor.native_value == "eco"
