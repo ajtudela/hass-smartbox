@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
-from smartbox.device.storage import WATER_STORAGE_CODE
+from smartbox.device.storage import _WATER_STORAGE_CODE as WATER_STORAGE_CODE
 
 from custom_components.smartbox.binary_sensor import (
     Charging,
@@ -21,7 +22,18 @@ from custom_components.smartbox.sensor import (
     _format_charging_days,
     _format_charging_slot,
 )
-from tests.stack import NoopFanout, engine_with_node
+
+if TYPE_CHECKING:
+    from custom_components.smartbox.identity import SmartboxNodeInfo
+
+from tests.stack import (
+    NoopFanout,
+    engine_with_node,
+    make_device,
+    make_node,
+    node_with,
+    session_for,
+)
 
 DEV = "device_1"
 ADDR = 1
@@ -45,25 +57,31 @@ SETUP = {
 }
 
 
-def _node(node_type: str = "acm") -> MagicMock:
-    node = MagicMock()
-    node.node_type = node_type
-    node.name = "Node"
-    node.node_id = f"{DEV}_{ADDR}"
-    node.addr = ADDR
-    node.dev_id = DEV
-    node.setup = SETUP
-    node.status = STATUS
-    node.reseller = SimpleNamespace(web_url="https://web_url/", name="Test API name")
-    node.home_id = "home_1"
-    node.pid = "0109"
-    node.hw_version = "hw"
-    node.supported_wire_type = node_type in {t.value for t in SmartboxNodeType}
-    node.heater_node = node_type in {"htr", "htr_mod", "acm"}
-    node.heater_surface = node_type in {"htr", "htr_mod", "acm"}
-    node.thermostat_surface = node_type == "thm"
-    node.boost_available = False
-    return node
+_DEVICE = make_device(
+    dev_id=DEV,
+    name="Box",
+    home_id="home_1",
+    reseller=SimpleNamespace(web_url="https://web_url/", name="Test API name"),
+)
+
+
+def _node(
+    node_type: str = "acm",
+    *,
+    pid: str = "0109",
+    setup: dict | None = None,
+    status: dict | None = None,
+) -> SmartboxNodeInfo:
+    return make_node(
+        _DEVICE,
+        node_type=node_type,
+        addr=ADDR,
+        name="Node",
+        pid=pid,
+        fw_version="1.9",
+        setup=SETUP if setup is None else setup,
+        status=STATUS if status is None else status,
+    )
 
 
 def _entity(cls, status=None, setup=None, *, node_type="acm"):
@@ -75,8 +93,16 @@ def _entity(cls, status=None, setup=None, *, node_type="acm"):
         status=STATUS if status is None else status,
         setup=SETUP if setup is None else setup,
     )
+    node = _node(
+        node_type,
+        setup=SETUP if setup is None else setup,
+        status=STATUS if status is None else status,
+    )
     return cls(
-        _node(node_type), MagicMock(), SimpleNamespace(engine=engine), NoopFanout()
+        node,
+        MagicMock(),
+        SimpleNamespace(session=session_for(engine, node)),
+        NoopFanout(),
     )
 
 
@@ -181,16 +207,13 @@ def test_thermostat_gets_temperature_and_its_own_schedule_but_no_energy() -> Non
 
 def test_thm_28_gets_the_heater_schedule_not_the_thermostat_one() -> None:
     """The Tevolve floor thermostat uses the heater int-slot programme."""
-    node = _node("thm")
-    node.pid = "0128"
-    node.heater_surface = True
-    node.thermostat_surface = False
+    node = _node("thm", pid="0128")
     runtime = SimpleNamespace(
         services=SimpleNamespace(schedule=[], thermostat_schedule=[])
     )
     groups = _build_node_sensors(node, MagicMock(), runtime, NoopFanout())
     classes = {type(entity).__name__ for entities, _ in groups for entity in entities}
-    assert classes == {"TemperatureSensor", "ScheduleSensor"}
+    assert classes == {"TemperatureSensor", "ScheduleSensor", "BoostEndTimeSensor"}
     assert len(runtime.services.schedule) == 1
     assert runtime.services.thermostat_schedule == []
 
@@ -198,7 +221,7 @@ def test_thm_28_gets_the_heater_schedule_not_the_thermostat_one() -> None:
 def test_water_storage_has_no_generic_heater_schedule() -> None:
     """2A uses ON/OFF_AUTO profiles this integration does not model."""
     node = _node("acm")
-    node.pid = "082A"
+    node = node_with(node, pid="082A")
     runtime = SimpleNamespace(
         services=SimpleNamespace(
             schedule=[], thermostat_schedule=[], charging=[], boost=[]
@@ -229,7 +252,7 @@ def test_energy_node_types_exclude_thermostats() -> None:
     assert SmartboxNodeType.PMO in ENERGY_NODE_TYPES
 
 
-def _runtime_for(node: MagicMock) -> SimpleNamespace:
+def _runtime_for(node: SmartboxNodeInfo) -> SimpleNamespace:
     """Build a runtime whose engine world holds this node's status."""
     engine = engine_with_node(
         dev_id=DEV,
@@ -238,20 +261,18 @@ def _runtime_for(node: MagicMock) -> SimpleNamespace:
         status=node.status,
         setup=node.setup,
     )
-    return SimpleNamespace(engine=engine)
+    return SimpleNamespace(session=session_for(engine, node))
 
 
 def test_thermostat_binary_sensor_gating() -> None:
-    node = _node("thm")
-    # batt_level/error_code are not app-backed and presence is a panel-touch
-    # artifact; only the generic low_batt shell field is honoured, and the
-    # entity exists before the field arrives.
-    node.status = {
-        "presence": True,
-        "error_code": 0,
-        "batt_level": 6,
-    }
-    node.setup = {}
+    node = _node(
+        "thm",
+        setup={},
+        # batt_level/error_code are not app-backed; presence is a panel-touch
+        # artifact. Only the generic low_batt shell field is honoured, and the
+        # entity exists before the field arrives.
+        status={"presence": True, "error_code": 0, "batt_level": 6},
+    )
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )
@@ -260,12 +281,14 @@ def test_thermostat_binary_sensor_gating() -> None:
 
 
 def test_storage_heater_binary_sensor_gating() -> None:
-    node = _node("acm")
-    node.status = {"french_rule_pir_state": False, "charging": True}
-    node.setup = {
-        "extra_options": {"pir_enabled": True},
-        "factory_options": {"true_radiant_available": True},
-    }
+    node = _node(
+        "acm",
+        setup={
+            "extra_options": {"pir_enabled": True},
+            "factory_options": {"true_radiant_available": True},
+        },
+        status={"french_rule_pir_state": False, "charging": True},
+    )
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )
@@ -280,10 +303,12 @@ def test_storage_heater_binary_sensor_gating() -> None:
 
 def test_helki_resistor_indicator_needs_the_capability() -> None:
     """The Helki RESISTOR flag follows status.heating and the factory key."""
-    node = _node("acm")
-    node.pid = "081C0000"
-    node.status = {"heating": True}
-    node.setup = {"factory_options": {"resistor_available": True}}
+    node = _node(
+        "acm",
+        pid="081C0000",
+        setup={"factory_options": {"resistor_available": True}},
+        status={"heating": True},
+    )
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )
@@ -293,7 +318,7 @@ def test_helki_resistor_indicator_needs_the_capability() -> None:
     assert entities["Resistor"].is_on is True
     assert entities["Resistor"].entity_registry_enabled_default is False
 
-    node.setup = {"factory_options": {}}
+    node = node_with(node, setup={"factory_options": {}})
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )
@@ -303,11 +328,12 @@ def test_helki_resistor_indicator_needs_the_capability() -> None:
 
 
 def test_water_storage_gets_level_binaries_instead_of_charging() -> None:
-    node = _node("acm")
-    node.pid = f"08{WATER_STORAGE_CODE}0000"
-    node.setup = {}
-
-    node.status = {"charging": True, "charge_level": 50}
+    node = _node(
+        "acm",
+        pid=f"08{WATER_STORAGE_CODE}0000",
+        setup={},
+        status={"charging": True, "charge_level": 50},
+    )
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )
@@ -323,7 +349,7 @@ def test_water_storage_gets_level_binaries_instead_of_charging() -> None:
     assert entities["WaterReady"].is_on is True
     assert entities["WaterFullyReady"].is_on is False
 
-    node.status = {"charging": False, "charge_level": 100}
+    node = node_with(node, status={"charging": False, "charge_level": 100})
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )
@@ -335,7 +361,7 @@ def test_water_storage_gets_level_binaries_instead_of_charging() -> None:
 
     # No status body and a body without charge_level both render unknown.
     for status in ({}, {"charging": False}):
-        node.status = status
+        node = node_with(node, status=status)
         groups = _build_node_binary_sensors(
             node, MagicMock(), _runtime_for(node), NoopFanout()
         )
@@ -349,9 +375,11 @@ def test_water_storage_gets_level_binaries_instead_of_charging() -> None:
 
 
 def test_pir_presence_needs_the_setup_gate() -> None:
-    node = _node("htr")
-    node.status = {"french_rule_pir_state": True}
-    node.setup = {"extra_options": {"pir_enabled": False}}
+    node = _node(
+        "htr",
+        setup={"extra_options": {"pir_enabled": False}},
+        status={"french_rule_pir_state": True},
+    )
     groups = _build_node_binary_sensors(
         node, MagicMock(), _runtime_for(node), NoopFanout()
     )

@@ -50,7 +50,7 @@ async def _api_version(runtime: SmartboxRuntime) -> str:
     """Read one runtime's API version, mapping failures to text."""
     try:
         async with asyncio.timeout(_API_FACT_TIMEOUT):
-            api_version = await runtime.client.get_api_version()
+            api_version = await runtime.session.api_version()
             return ".".join(
                 str(api_version[key])
                 for key in ("major", "minor", "subminor", "commit")
@@ -63,7 +63,7 @@ async def _api_health(runtime: SmartboxRuntime) -> str:
     """Read one runtime's health endpoint, mapping failures to text."""
     try:
         async with asyncio.timeout(_API_FACT_TIMEOUT):
-            return str((await runtime.client.health_check())["message"])
+            return str((await runtime.session.health_check())["message"])
     except Exception as ex:  # noqa: BLE001 - every failure becomes a visible value
         return f"error: {type(ex).__name__}"
 

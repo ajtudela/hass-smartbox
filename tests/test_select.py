@@ -432,7 +432,10 @@ async def test_storage_ui_mode_select_is_built(hass, mock_smartbox, config_entry
     node = next(n for n in runtime.identity.nodes if n.node_type == "acm")
     factory = dict(node.setup.get("factory_options") or {})
     factory["ui_mode"] = 2
-    enriched = replace(node, setup={**node.setup, "factory_options": factory})
+    enriched = replace(
+        node,
+        entry=replace(node.entry, setup={**node.setup, "factory_options": factory}),
+    )
     groups = _build_node_selects(enriched, config_entry, runtime, MagicMock())
     assert any(
         isinstance(entity, StorageUIMode)
@@ -451,7 +454,10 @@ async def test_storage_ui_mode_is_elnur_only(hass, mock_smartbox, config_entry):
     node = next(n for n in runtime.identity.nodes if n.node_type == "acm")
     factory = dict(node.setup.get("factory_options") or {})
     factory["ui_mode"] = 2
-    enriched = replace(node, setup={**node.setup, "factory_options": factory})
+    enriched = replace(
+        node,
+        entry=replace(node.entry, setup={**node.setup, "factory_options": factory}),
+    )
     groups = _build_node_selects(enriched, config_entry, runtime, MagicMock())
     assert not any(
         isinstance(entity, StorageUIMode)

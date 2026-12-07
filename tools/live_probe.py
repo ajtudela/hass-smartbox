@@ -56,8 +56,8 @@ from smartbox.protocol import (
     WsUserTransport,
     api_base_url,
     check_ws_user_support,
-    jwt_user_id,
 )
+from smartbox.protocol.jwt import jwt_user_id
 from smartbox.token_cache import FileTokenCache, account_stamp
 
 if TYPE_CHECKING:

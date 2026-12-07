@@ -109,7 +109,7 @@ def _device_labels(runtime: SmartboxRuntime | None) -> dict[str, str]:
     if runtime is None:
         return {}
     dev_ids = {device.dev_id for device in runtime.identity.devices if device.dev_id}
-    dev_ids.update(dev_id for dev_id in runtime.engine.world.devices if dev_id)
+    dev_ids.update(dev_id for dev_id in runtime.session.world.devices if dev_id)
     return {
         dev_id: f"device_{index}"
         for index, dev_id in enumerate(sorted(dev_ids), start=1)
@@ -156,7 +156,10 @@ def _label_identifier(
         )
         if is_whole_value or is_node_prefix or is_label_suffix:
             return labels[dev_id]
-        return dev_id
+        # A non-numeric device id is unambiguous inside free text (an entity
+        # id like ``climate.secret_device_9``). Numeric ids keep the strict
+        # heuristics so a year or reading is not rewritten.
+        return labels[dev_id] if not dev_id.isdigit() else dev_id
 
     return pattern.sub(replace, value)
 
@@ -201,31 +204,38 @@ def _runtime_diagnostics(
             "feed": None,
             "membership": None,
             "statistics_import": None,
+            "discovery": None,
         }
     return {
-        "transport": {"type": "ws_user", **runtime.transport.facts},
+        "transport": {"type": "ws_user", **runtime.session.transport_facts},
+        "discovery": {
+            "complete": runtime.identity.complete,
+            "devices": len(runtime.identity.devices),
+            "nodes": len(runtime.identity.nodes),
+            "catalog_nodes": len(runtime.session.catalog.nodes),
+        },
         # Terminal supervision state (ws_user disappeared / rejected
         # credentials): the monitor re-probes or starts reauth on these, so a
         # stuck entry shows up here.
         "supervision": {
-            "unsupported": runtime.engine.unsupported,
-            "auth_failed": runtime.engine.auth_failed,
+            "unsupported": runtime.session.unsupported,
+            "auth_failed": runtime.session.auth_failed,
             "terminal_error": (
                 None
-                if runtime.engine.terminal_error is None
-                else str(runtime.engine.terminal_error)
+                if runtime.session.terminal_error is None
+                else str(runtime.session.terminal_error)
             ),
         },
         "token_expiry": (
             None
-            if (expiry := runtime.auth.token_expiry) is None
+            if (expiry := runtime.session.token_expiry) is None
             else expiry.isoformat()
         ),
         # Whether setup resumed the stored bundle or minted a fresh session.
-        "token_origin": runtime.token_origin,
+        "token_origin": runtime.session.token_origin,
         # Feed (websocket) state: whether values are still flowing, why the
         # feed went down, how long it has been down and the outage history.
-        "feed": runtime.engine.feed.facts,
+        "feed": runtime.session.feed.facts,
         # Nodes reported after setup: the reload hint and what it lists. The
         # removal identifier can name a registry device that is no longer in
         # the account, so it has no label to map to; the label field carries
@@ -285,7 +295,7 @@ def _engine_diagnostics(
 ) -> dict[str, Any]:
     """Return the engine store: device slots + per-node slots (raw wire)."""
     devices: dict[str, Any] = {}
-    for dev_id, device in runtime.engine.world.devices.items():
+    for dev_id, device in runtime.session.world.devices.items():
         devices[labels.get(dev_id, "device_unknown")] = async_redact_data(
             {
                 "connected": device.connected,
@@ -318,6 +328,6 @@ def _engine_diagnostics(
                 "slot": deadline.slot,
                 "expires_in": round(deadline.expires_in, 3),
             }
-            for deadline in runtime.engine.deadlines
+            for deadline in runtime.session.deadlines
         ],
     }

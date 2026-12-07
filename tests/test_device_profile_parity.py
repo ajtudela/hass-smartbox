@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from smartbox.device import BoostOptions, controller_for, facts_for
 from smartbox.device.modes import (
     boost_activation_takes_parameters,
     boost_params_editable,
@@ -21,11 +22,15 @@ from smartbox.device.profile import (
     prog_bounds_c,
 )
 
-from custom_components.smartbox.boost_policy import (
-    boost_activation_mode,
-    boost_params_configurable,
-    runback_params_configurable,
-)
+
+def _options(
+    node_type: str,
+    pid: str,
+    setup: dict[str, object],
+    status: dict[str, object],
+) -> BoostOptions:
+    facts = facts_for(node_type, pid, setup=setup)
+    return controller_for(facts).boost_options(facts, status)
 
 
 def _limits(node_type: str, pid: str, fw: str, setup: dict[str, str] | None = None):
@@ -207,21 +212,23 @@ def test_full_boost_attribute_visibility_follows_the_advertised_modes() -> None:
     both = {"boost_modes_available": ["temp_and_time", "runback"]}
     none: dict[str, object] = {"boost_modes_available": []}
 
-    assert boost_activation_mode("0134", setup, temp) == "temp_and_time"
-    assert boost_activation_mode("0134", setup, fixed) == "max_temp_fixed_time"
-    assert boost_activation_mode("0134", setup, none) is None
-    assert boost_activation_mode("011D", setup, none) == "max_temp_fixed_time"
-    assert boost_activation_mode("081C", setup, none) is None
-    assert boost_activation_mode("082E", setup, none) is None
-    assert boost_params_configurable("acm", "0114", setup, none) is False
+    assert _options("htr", "0134", setup, temp).activation_mode == "temp_and_time"
+    assert (
+        _options("htr", "0134", setup, fixed).activation_mode == "max_temp_fixed_time"
+    )
+    assert _options("htr", "0134", setup, none).activation_mode is None
+    assert _options("htr", "011D", setup, none).activation_mode == "max_temp_fixed_time"
+    assert _options("htr", "081C", setup, none).activation_mode is None
+    assert _options("htr", "082E", setup, none).activation_mode is None
+    assert _options("acm", "0114", setup, none).params is False
 
-    assert boost_params_configurable("htr", "0134", setup, temp) is True
-    assert boost_params_configurable("htr", "0134", setup, fixed) is False
-    assert runback_params_configurable("0134", setup, both) is True
-    assert runback_params_configurable("0134", setup, temp) is False
+    assert _options("htr", "0134", setup, temp).params is True
+    assert _options("htr", "0134", setup, fixed).params is False
+    assert _options("htr", "0134", setup, both).runback_params is True
+    assert _options("htr", "0134", setup, temp).runback_params is False
     # Legacy config 2 keeps its device-backed sliders.
     legacy = {"factory_options": {"boost_config": 2}}
-    assert boost_params_configurable("htr", "0132", legacy, {}) is True
+    assert _options("htr", "0132", legacy, {}).params is True
 
 
 def test_thm_surface_follows_the_controller_family() -> None:

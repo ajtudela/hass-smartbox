@@ -46,9 +46,9 @@ set_boost_mode:
         leaves the device's value unchanged.
       selector:
         number:
-          min: 1
+          min: 60
           max: 1440
-          step: 1
+          step: 60
           unit_of_measurement: "min"
 
 set_boost_params:

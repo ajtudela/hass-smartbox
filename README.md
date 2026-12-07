@@ -37,7 +37,7 @@ The setup flow offers these providers. The link identifies the brand/account; mo
 | Technotherm | https://ttiapp.technotherm.com/ | Shares the Lucht LHZ tenant |
 | SmartControl | https://app.smart-control.eu/ | Shares the Lucht LHZ tenant |
 
-Accounts whose backend only serves the retired `socket_io` transport need 2.6.x; the 3.0 line requires `ws_user`. The public web-app check above is a hint: fourteen provider apps ship the `ws_user` client, while the EHC public app remains legacy `socket.io` (2026-11-25 audit). The setup probe is authoritative for an individual account — if it reports `unsupported`, stay on 2.6.x. See the websocket warning below.
+Accounts whose backend only serves the retired `socket_io` transport need 2.6.x; the 3.0 line requires `ws_user`. The public web-app check above is a hint: fourteen provider apps ship the `ws_user` client, while the EHC public app remains legacy `socket.io` (2026-11-25 audit). The config flow's one-shot check is authoritative for an individual account — if it reports `unsupported`, stay on 2.6.x. Normal entry setup opens only the supervised socket. See the websocket warning below.
 
 ## Installation
 
@@ -56,7 +56,7 @@ If **Smartbox** does not appear yet, the catalog may still be updating. HACS use
 1. Open your Home Assistant configuration directory (where `configuration.yaml` lives).
 1. Create `custom_components/` if it does not exist.
 1. Copy the **whole** `custom_components/smartbox/` directory from this repository (or the release archive) into it, preserving `brand/`, `translations/`, `frontend/`, and the JSON/YAML files. The `frontend/` directory carries the bundled program card; the integration serves it automatically, so there is no separate Lovelace resource or HACS plugin to install.
-1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox==3.3.0rc2"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release candidate pairs with the published `smartbox` release candidate that carries the 3.3 device package.
+1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox==3.3.0rc3"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release candidate pairs with the published `smartbox` release candidate that carries the 3.3 device package.
 1. Restart Home Assistant
 1. Hard-refresh the browser (`Ctrl+Shift+R` / `Cmd+Shift+R`) after the restart or an upgrade, so the new frontend module is loaded.
 
@@ -104,7 +104,9 @@ Since `3.1.0` the integration runs on the separate `smartbox` library:
 
 * `smartbox.protocol` — auth (token manager), the REST client, the `ws_user` websocket transport and the named write operations.
 * `smartbox.core` — the versioned state store + engine: snapshot ingestion, websocket-frame merging, availability tracking and write-confirmation windows.
-* `custom_components/smartbox` — the HA adapter: config flow, entity platforms, diagnostics.
+* `smartbox.device` — the reviewed product-code table, controller profiles, capability gates, storage/lock/boost rules and the setpoint/schedule/boost planners.
+* `smartbox.session` — the composition root: the neutral `DeviceCatalog` (boxes/nodes and their discovery snapshots), REST discovery, the discovery/live facts precedence, the client/transport lifecycle and the named `session.writes` facade.
+* `custom_components/smartbox` — the HA adapter: config flow, entity platforms, diagnostics. It reads the catalog projections and writes only through `session.writes`.
 
 `manifest.json` requires the `smartbox` package from PyPI, so HACS/HA installs it. The 3.0.0 release vendored the same layers; the split is the 3.1 line.
 
@@ -124,7 +126,7 @@ reconfigure and entry removal clear the stored bundle. Diagnostics expose
 Status updates arrive over the `ws_user` channel (the vendor web apps' transport): ONE connection for the whole account. A client-side 60-second heartbeat, alongside the proxy's own PINGs, supervises the session — the periodic "Server has stopped communicating" aborts of the legacy per-device `socket_io` transport disappear. The server cuts the socket at the access token's 4-hour expiry (~4-second outage while it reconnects with a fresh token); that is the steady state, by design.
 
 > [!WARNING]
-> **BREAKING:** the socket_io fallback is GONE. Most reseller keys dial the shared host (`users-api.helki.com`); Elnur dials `api-elnur.helki.com`. The key selects the tenant's credentials, serial id, referer and API host. The setup probes `ws_user` once with a fresh token, and a host that does not serve it cannot work with this version (the config entry fails with an "unsupported" error). `ws_user` is live-verified on the shared host; tenant deployments other than the probed one are unverified, not known-bad. Accounts whose backend only serves socket_io must stay on 2.6.x; the legacy EHC public app is the known example (2026-11-15 audit). Electrorad migrated to `ws_user` on 2026-11-06. Transient probe trouble (a 5xx-ing or unreachable host) retries via the normal `ConfigEntryNotReady` retry — a transport verdict is never inferred from transient trouble.
+> **BREAKING:** the socket_io fallback is GONE. Most reseller keys dial the shared host (`users-api.helki.com`); Elnur dials `api-elnur.helki.com`. The key selects the tenant's credentials, serial id, referer and API host. The config flow checks `ws_user` once with a fresh token when the account is added, and a host that does not serve it is rejected with an "unsupported" error. Entry setup opens only the supervised socket, so the backend sees one long-lived connection. `ws_user` is live-verified on the shared host; tenant deployments other than the probed one are unverified, not known-bad. Accounts whose backend only serves socket_io must stay on 2.6.x; the legacy EHC public app is the known example (2026-11-15 audit). Electrorad migrated to `ws_user` on 2026-11-06. A transient config-flow failure (5xx or unreachable host) shows the `cannot_connect` form error and can be resubmitted; entry setup retries grant/discovery failures through `ConfigEntryNotReady`. A `ws_user` verdict for an existing entry arrives after setup: the supervised socket's handshake raises the repair issue and the monitor re-probes in place. A transport verdict is never inferred from transient trouble.
 
 The transport is visible in Settings → Devices → diagnostics as `runtime.transport`.
 
@@ -272,7 +274,7 @@ See [Node availability](#node-availability) for what the Unavailable state means
 These are the boundaries of what the integration can do; the linked sections explain the details.
 
 * **Cloud-only.** State and commands travel through the vendor cloud; there is no local or LAN control. Without internet the entities keep their last values until the feed is declared stale and they turn Unavailable. The 4-hour token refresh also cuts the socket for a few seconds (see [Websocket transport](#websocket-transport)).
-* **`ws_user` accounts only.** Accounts whose backend only serves the retired `socket_io` transport must stay on 2.6.x. The setup probe decides; the remaining known example is the legacy EHC public app. Electrorad migrated to `ws_user` (2026-11-06; see [Supported resellers](#supported-resellers)).
+* **`ws_user` accounts only.** Accounts whose backend only serves the retired `socket_io` transport must stay on 2.6.x. The config-flow check decides; entry setup opens only the supervised socket. The remaining known example is the legacy EHC public app. Electrorad migrated to `ws_user` (2026-11-06; see [Supported resellers](#supported-resellers)).
 * **No real-time consumption.** The API exposes hourly counters with a 15–20 minute blind window at the top of each hour, so the total consumption sensor can lag by about an hour and never updates in real time (see [Consumption](#consumption)).
 * **Coarse polling where the wire is silent.** PMO power polls every 60 seconds (configurable), the RTC drift every 5 minutes, and consumption every 15 minutes. These are the only values that do not arrive by push.
 * **Writes are confirmed, not guaranteed.** A write is applied optimistically and the node turns Unavailable if it does not confirm within the window; the vendor app behaves the same way. The server read-through can also lag several seconds after a successful POST (see [Write confirmation](#write-confirmation)).
@@ -477,7 +479,7 @@ You can see if all the smartbox component are available here [![Open your Home A
 
 ### Logs
 
-Enable debug logging from the integration page: **Settings** > **Devices & services** > **Smartbox** > the three-dot menu > **Enable debug logging**. The manifest declares the `smartbox` library logger, so this enables debug logging for the integration modules and the library's `smartbox.protocol` and `smartbox.core` layers.
+Enable debug logging from the integration page: **Settings** > **Devices & services** > **Smartbox** > the three-dot menu > **Enable debug logging**. The manifest declares the `smartbox` library logger, so this enables debug logging for the integration modules and the library's `smartbox.protocol`, `smartbox.core`, `smartbox.device` and `smartbox.session` layers.
 
 On Home Assistant 2026.11 and later, the debug banner on the integration page has a **Show logs** button. It opens the Smartbox Live log, filtered to the integration and its library lines.
 
@@ -495,7 +497,7 @@ See the [Home Assistant logger docs] for how to view the actual logs. Please fil
 ## Development / live probing
 
 > [!IMPORTANT]
-> This release candidate pins `smartbox==3.3.0rc2`, so a fresh
+> This release candidate pins `smartbox==3.3.0rc3`, so a fresh
 > `uv sync --all-extras --dev` installs the published RC. To develop against
 > local library changes, run `tools/dev_install_library.sh` after syncing (it
 > installs `../smartbox` editable; override with `SMARTBOX_LIB=/path`).

@@ -45,9 +45,12 @@ def test_wire_node_taxonomy_is_the_api_enum() -> None:
     (towel rails, WiFi heater variants, floor thermostats, water/solar storage);
     the API's ``nodes[].type`` and path segments use only the five wire values.
     """
+    from smartbox.session import WIRE_NODE_TYPES as LIBRARY_WIRE_NODE_TYPES  # noqa: PLC0415 - locality
+
     from custom_components.smartbox.const import ENERGY_NODE_TYPES, WIRE_NODE_TYPES  # noqa: PLC0415 - locality
 
     assert frozenset(SmartboxNodeType) == WIRE_NODE_TYPES
+    assert WIRE_NODE_TYPES == LIBRARY_WIRE_NODE_TYPES
     assert SmartboxNodeType.THM not in ENERGY_NODE_TYPES
     assert "towel_rail_heater" not in WIRE_NODE_TYPES
     assert "floor_thermostat" not in WIRE_NODE_TYPES

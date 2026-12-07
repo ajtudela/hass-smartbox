@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from homeassistant.components.number import ATTR_VALUE, DOMAIN as NUMBER_DOMAIN
 from homeassistant.components.number.const import SERVICE_SET_VALUE
@@ -27,7 +28,9 @@ from homeassistant.helpers.entity_component import async_update_entity
 from homeassistant.util.unit_conversion import TemperatureConverter
 import pytest
 from smartbox.core.state import NodeState
+from smartbox.protocol.client import NodeRef
 from smartbox.protocol.values import celsius_to_node_units, node_units_to_celsius
+from smartbox.session import SessionWrites
 
 from custom_components.smartbox.compat import vol
 from custom_components.smartbox.const import DOMAIN, SERVICE_SET_BOOST_PARAMS
@@ -55,6 +58,8 @@ from tests.mocks import (
 from tests.stack import (
     confirm_setup_write,
     confirm_write,
+    make_device,
+    make_node,
     push_setup_update,
     ref,
     seed_stack,
@@ -96,7 +101,7 @@ async def test_power_limit(hass, mock_smartbox, config_entry):
     mock_device_1 = (await mock_smartbox.session.get_devices())[0]
     dev_id = mock_device_1["dev_id"]
     assert (
-        runtime.engine.device(dev_id).power_limit == MOCK_SMARTBOX_DEVICE_POWER[dev_id]
+        runtime.session.device(dev_id).power_limit == MOCK_SMARTBOX_DEVICE_POWER[dev_id]
     )
 
     entity_id = get_power_limit_number_entity_id(mock_device_1)
@@ -113,16 +118,17 @@ async def test_power_limit(hass, mock_smartbox, config_entry):
     )
     state = hass.states.get(entity_id)
     assert state.state == "500"
-    assert runtime.engine.device(dev_id).power_limit == 500
+    assert runtime.session.device(dev_id).power_limit == 500
 
 
 def test_number_limits_fall_back_to_the_discovery_pid():
     """A partial live version still uses the discovery PID for limits."""
     entity = object.__new__(MaxTemperature)
-    entity._node = SimpleNamespace(
+    entity._node = make_node(
+        make_device(),
         node_type="htr",
         pid="04020000",
-        version={"fw_version": "1.9"},
+        fw_version="1.9",
         setup={},
     )
     entity._node_state = lambda: NodeState(
@@ -755,6 +761,40 @@ async def test_boost_numbers_malformed_extra_options_render_none(
     assert duration_entity is not None
     assert temp_entity.native_value is None
     assert duration_entity.native_value is None
+
+
+async def test_max_temperature_number_converts_fahrenheit_before_clamping_bounds():
+    """Writing a Fahrenheit max_stemp_limit passes a Celsius ceiling to bounds_c."""
+    entity = object.__new__(MaxTemperature)
+    entity._node = make_node(
+        make_device(dev_id="dev1"),
+        node_type="htr",
+        addr=0,
+        pid="01320000",
+        fw_version="1.9",
+        setup={"units": "F", "max_stemp_limit": "24.0"},
+        status={"units": "F"},
+    )
+    entity._dev_id = "dev1"
+    entity._node_key = "htr/0"
+    entity._ref = NodeRef("htr", "0")
+    set_max = AsyncMock()
+    stub_engine = SimpleNamespace(
+        node=lambda _dev_id, _key: None,
+        set_max_stemp_limit=set_max,
+    )
+    entity._runtime = SimpleNamespace(
+        session=SimpleNamespace(
+            facts=lambda _dev_id, _key: entity._node.facts,
+            writes=SessionWrites(
+                stub_engine, facts_for=lambda _dev_id, _key: entity._node.facts
+            ),
+        )
+    )
+    await entity.async_set_native_value(72.0)
+    set_max.assert_awaited_once()
+    kwargs = set_max.await_args.kwargs
+    assert kwargs["bounds_c"]["comf_temp"][1] == pytest.approx(22.0)
 
 
 async def test_node_power_limit(hass, mock_smartbox, config_entry):

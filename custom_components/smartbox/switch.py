@@ -1,7 +1,7 @@
 """Support for Smartbox switch entities.
 
 Entities read state through the adapter's typed accessors over
-``runtime.engine`` and write through its named ops; updates arrive via the
+``runtime.session`` and write through its named ops; updates arrive via the
 shared ``EngineChangeFanOut``, with one registration per node - or per device
 for the box-level switches. The REST discovery identities are kept only for
 registry identity, device-info fields and the entity creation gates.
@@ -16,22 +16,15 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
-from smartbox.core.state import Change, DeviceChange, NodeChange
-from smartbox.device.modes import boost_uses_legacy_path, lock_kind
-from smartbox.device.profile import ControllerLimits, max_limit_bounds
+from smartbox.core import Change, DeviceChange, NodeChange
 from smartbox.protocol.values import celsius_to_node_units, node_units_to_celsius
 
 from .adapter import (
     EngineChangeFanOut,
     SmartboxBoxAdapterEntity,
     SmartboxNodeAdapterEntity,
-    node_boost_params,
-    node_max_stemp_limit,
-    node_power_limit,
-    node_setup_bool,
-    node_units,
 )
-from .boost_activation import plan_boost
+from .boost_activation import apply_boost_plan, deactivate_boost, plan_boost
 from .entity_builder import EntityBuilder
 from .exceptions import user_error
 from .identity import (
@@ -47,7 +40,6 @@ from .identity import (
 from .mapping import get_boost_end_datetime
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from datetime import datetime
 
     from homeassistant.core import HomeAssistant
@@ -164,16 +156,7 @@ def _build_node_switches(  # noqa: C901, PLR0912 - one branch per capability
             RunbackModeSwitch(node, entry, runtime, fanout, "runback_mode")
         )
 
-    if (
-        node.heater_surface
-        and lock_kind(
-            node.node_type,
-            node.pid,
-            node.version.get("fw_version"),
-            node.setup,
-        )
-        == "bool"
-    ):
+    if node.heater_surface and node.capabilities.lock.kind == "bool":
         _LOGGER.debug("Creating lock switch for node %r", node.name)
         switch_entities.append(ChildLockSwitch(node, entry, runtime, fanout, "lock"))
 
@@ -213,11 +196,11 @@ class AwaySwitch(SmartboxBoxAdapterEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn on the switch."""
-        await self._runtime.engine.set_away(self._dev_id, away=True)
+        await self._runtime.session.writes.set_away(self._dev_id, away=True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn off the switch."""
-        await self._runtime.engine.set_away(self._dev_id, away=False)
+        await self._runtime.session.writes.set_away(self._dev_id, away=False)
 
     @property
     def is_on(self) -> bool:
@@ -278,7 +261,7 @@ class NoPowerLimitSwitch(SmartboxBoxAdapterEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn on the switch (remove the limit)."""
-        await self._runtime.engine.set_power_limit(self._dev_id, 0)
+        await self._runtime.session.writes.set_power_limit(self._dev_id, 0)
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn off the switch (restore the last known limit)."""
@@ -288,7 +271,7 @@ class NoPowerLimitSwitch(SmartboxBoxAdapterEntity, SwitchEntity):
             # toggle: the switch just snapped back.
             msg = "box_power_limit_not_known"
             raise user_error(msg)
-        await self._runtime.engine.set_power_limit(self._dev_id, limit)
+        await self._runtime.session.writes.set_power_limit(self._dev_id, limit)
 
     @property
     def is_on(self) -> bool | None:
@@ -323,21 +306,23 @@ class NoNodePowerLimitSwitch(SmartboxNodeSwitchEntity):
     async def async_added_to_hass(self) -> None:
         """Seed the last-non-zero memory from the store."""
         await super().async_added_to_hass()
-        limit = node_power_limit(self._node_state())
+        limit = self._node_view.power_limit()
         if limit:
             self._last_nonzero_power_limit = limit
 
     def _async_change(self, change: Change) -> None:
         """Track non-zero limits seen on the wire."""
         if isinstance(change, NodeChange) and change.kind == "setup":
-            limit = node_power_limit(change.node)
+            limit = self._node_view.power_limit()
             if limit:
                 self._last_nonzero_power_limit = limit
         super()._async_change(change)
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn on the switch (remove the limit)."""
-        await self._runtime.engine.set_node_power_limit(self._dev_id, self._ref, 0)
+        await self._runtime.session.writes.set_node_power_limit(
+            self._dev_id, self._ref, 0
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn off the switch (restore the last known limit)."""
@@ -345,12 +330,14 @@ class NoNodePowerLimitSwitch(SmartboxNodeSwitchEntity):
         if limit is None:
             msg = "node_power_limit_not_known"
             raise user_error(msg)
-        await self._runtime.engine.set_node_power_limit(self._dev_id, self._ref, limit)
+        await self._runtime.session.writes.set_node_power_limit(
+            self._dev_id, self._ref, limit
+        )
 
     @property
     def is_on(self) -> bool | None:
         """Return true if the switch is on; None while the limit is unknown."""
-        limit = node_power_limit(self._node_state())
+        limit = self._node_view.power_limit()
         return None if limit is None else limit == 0
 
 
@@ -359,20 +346,20 @@ class WindowModeSwitch(SmartboxNodeSwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn on the switch."""
-        await self._runtime.engine.set_window_mode(
+        await self._runtime.session.writes.set_window_mode(
             self._dev_id, self._ref, enabled=True
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn off the switch."""
-        await self._runtime.engine.set_window_mode(
+        await self._runtime.session.writes.set_window_mode(
             self._dev_id, self._ref, enabled=False
         )
 
     @property
     def is_on(self) -> bool:
         """Return true if the switch is on."""
-        return bool(node_setup_bool(self._node_state(), "window_mode_enabled"))
+        return bool(self._node_view.setup_bool("window_mode_enabled"))
 
 
 class TrueRadiantSwitch(SmartboxNodeSwitchEntity):
@@ -380,20 +367,20 @@ class TrueRadiantSwitch(SmartboxNodeSwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn on the switch."""
-        await self._runtime.engine.set_true_radiant(
+        await self._runtime.session.writes.set_true_radiant(
             self._dev_id, self._ref, enabled=True
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn off the switch."""
-        await self._runtime.engine.set_true_radiant(
+        await self._runtime.session.writes.set_true_radiant(
             self._dev_id, self._ref, enabled=False
         )
 
     @property
     def is_on(self) -> bool:
         """Return true if the switch is on."""
-        return bool(node_setup_bool(self._node_state(), "true_radiant_enabled"))
+        return bool(self._node_view.setup_bool("true_radiant_enabled"))
 
 
 class BoostSwitch(SmartboxNodeSwitchEntity):
@@ -409,9 +396,8 @@ class BoostSwitch(SmartboxNodeSwitchEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return the state attributes."""
-        state = self._node_state()
         status = self._status
-        boost_temp, boost_minutes = node_boost_params(state)
+        boost_temp, boost_minutes = self._node_view.boost_params()
         boost_end: datetime | None = None
         remaining = 0
         end_time: str | None = None
@@ -438,36 +424,20 @@ class BoostSwitch(SmartboxNodeSwitchEntity):
             self._node,
             self._node_state(),
             getattr(self._runtime, "boost_prefs", None),
+            facts=self._runtime_facts(),
         )
-        if plan.mode is None:
-            await self._runtime.engine.set_boost(
-                self._dev_id,
-                self._ref,
-                on=True,
-                temperature=plan.temperature,
-                time_minutes=plan.minutes,
-                legacy=plan.legacy,
-            )
-            return
-        await self._runtime.engine.set_boost_mode(
-            self._dev_id,
-            self._ref,
-            active=True,
-            mode=plan.mode,
-            temperature=plan.temperature,
-            time_minutes=plan.minutes,
+        await apply_boost_plan(
+            self._runtime.session.writes, self._dev_id, self._ref, plan
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn off boost mode."""
         _LOGGER.debug("Deactivating boost mode for %r", self._node.name)
-        state = self._node_state()
-        setup = state.setup if state is not None else self._node.setup
-        await self._runtime.engine.set_boost(
+        await deactivate_boost(
+            self._runtime.session.writes,
             self._dev_id,
             self._ref,
-            on=False,
-            legacy=boost_uses_legacy_path(self._live_pid, setup),
+            legacy=self._boost_options().legacy,
         )
 
     @property
@@ -492,11 +462,15 @@ class ChildLockSwitch(SmartboxNodeSwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn on the child lock."""
-        await self._runtime.engine.set_lock(self._dev_id, self._ref, locked=True)
+        await self._runtime.session.writes.set_lock(
+            self._dev_id, self._ref, locked=True
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Turn off the child lock."""
-        await self._runtime.engine.set_lock(self._dev_id, self._ref, locked=False)
+        await self._runtime.session.writes.set_lock(
+            self._dev_id, self._ref, locked=False
+        )
 
     @property
     def is_on(self) -> bool:
@@ -536,15 +510,11 @@ class MaxTemperatureLimitSwitch(SmartboxNodeSwitchEntity, RestoreEntity):
         # provides one, so the device default is computed on demand.
         self._last_max_stemp_limit: str | None = None
 
-    def _controller_limits(self) -> ControllerLimits:
-        """Return the decoded controller limits for this node."""
-        return self._controller_profile().limits
-
     def _default_limit(self) -> float:
         """Return the device's default ceiling in the NODE's unit."""
-        units = node_units(self._node_state()) or "C"
+        units = self._node_view.units() or "C"
         return celsius_to_node_units(
-            max_limit_bounds(self._controller_limits())[1], units
+            self._controller_profile().max_limit_bounds[1], units
         )
 
     def _remember(self, limit: float) -> None:
@@ -556,13 +526,13 @@ class MaxTemperatureLimitSwitch(SmartboxNodeSwitchEntity, RestoreEntity):
         nonsense ceiling. Before the first snapshot the node's scale is
         unknown, so a positive value is kept as-is.
         """
-        units = node_units(self._node_state())
+        units = self._node_view.units()
         if units is None:
             if limit > 0:
                 self._last_max_stemp_limit = str(limit)
             return
         celsius = node_units_to_celsius(limit, units)
-        if 0 < celsius <= max_limit_bounds(self._controller_limits())[1]:
+        if 0 < celsius <= self._controller_profile().max_limit_bounds[1]:
             self._last_max_stemp_limit = str(limit)
 
     async def async_added_to_hass(self) -> None:
@@ -582,14 +552,14 @@ class MaxTemperatureLimitSwitch(SmartboxNodeSwitchEntity, RestoreEntity):
                         limit,
                         self._node.name,
                     )
-        limit = node_max_stemp_limit(self._node_state())
+        limit = self._node_view.max_stemp_limit()
         if limit is not None:
             self._remember(limit)
 
     def _async_change(self, change: Change) -> None:
         """Track non-zero max_stemp_limit values seen on the wire."""
         if isinstance(change, NodeChange) and change.kind == "setup":
-            limit = node_max_stemp_limit(change.node)
+            limit = self._node_view.max_stemp_limit()
             if limit is not None:
                 self._remember(limit)
         super()._async_change(change)
@@ -609,32 +579,20 @@ class MaxTemperatureLimitSwitch(SmartboxNodeSwitchEntity, RestoreEntity):
             if self._last_max_stemp_limit is not None
             else self._default_limit()
         )
-        profile = self._controller_profile(max_limit_c=limit)
-        await self._runtime.engine.set_max_stemp_limit(
-            self._dev_id,
-            self._ref,
-            limit,
-            node_units(self._node_state()),
-            bounds_c=profile.prog_bounds,
-            offset_c=profile.limits.profile_offset_c,
+        await self._runtime.session.writes.set_max_stemp_limit(
+            self._dev_id, self._ref, limit
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Disable the maximum temperature limit."""
-        profile = self._controller_profile(max_limit_c=None)
-        await self._runtime.engine.set_max_stemp_limit(
-            self._dev_id,
-            self._ref,
-            None,
-            node_units(self._node_state()),
-            bounds_c=profile.prog_bounds,
-            offset_c=profile.limits.profile_offset_c,
+        await self._runtime.session.writes.set_max_stemp_limit(
+            self._dev_id, self._ref, None
         )
 
     @property
     def is_on(self) -> bool:
         """Return true if the maximum temperature limit is enabled."""
-        return node_max_stemp_limit(self._node_state()) is not None
+        return self._node_view.max_stemp_limit() is not None
 
 
 class EasyModeSwitch(SmartboxNodeSwitchEntity):
@@ -654,15 +612,15 @@ class EasyModeSwitch(SmartboxNodeSwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Enable EASY mode; RUNBACK and EASY are mutually exclusive."""
-        if bool(self._status.get("runback", False)):
-            await self._runtime.engine.set_runback(
-                self._dev_id, self._ref, enabled=False
-            )
-        await self._runtime.engine.set_easy(self._dev_id, self._ref, enabled=True)
+        await self._runtime.session.writes.set_easy(
+            self._dev_id, self._ref, enabled=True
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Disable EASY mode."""
-        await self._runtime.engine.set_easy(self._dev_id, self._ref, enabled=False)
+        await self._runtime.session.writes.set_easy(
+            self._dev_id, self._ref, enabled=False
+        )
 
 
 class RunbackModeSwitch(SmartboxNodeSwitchEntity):
@@ -682,13 +640,15 @@ class RunbackModeSwitch(SmartboxNodeSwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Enable RUNBACK; EASY and RUNBACK are mutually exclusive."""
-        if bool(self._status.get("easy", False)):
-            await self._runtime.engine.set_easy(self._dev_id, self._ref, enabled=False)
-        await self._runtime.engine.set_runback(self._dev_id, self._ref, enabled=True)
+        await self._runtime.session.writes.set_runback(
+            self._dev_id, self._ref, enabled=True
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Disable RUNBACK."""
-        await self._runtime.engine.set_runback(self._dev_id, self._ref, enabled=False)
+        await self._runtime.session.writes.set_runback(
+            self._dev_id, self._ref, enabled=False
+        )
 
 
 class AntiGrippageSwitch(SmartboxNodeSwitchEntity):
@@ -697,23 +657,19 @@ class AntiGrippageSwitch(SmartboxNodeSwitchEntity):
     _attr_name = "Anti-grippage"
     _attr_icon = "mdi:snowflake-alert"
 
-    def _setup(self) -> Mapping[str, Any]:
-        state = self._node_state()
-        return state.setup if state is not None else self._node.setup
-
     @property
     def is_on(self) -> bool:
         """Return whether anti-grippage is enabled."""
-        return self._setup().get("anti_grippage") in ("on", True)
+        return self._setup.get("anti_grippage") in ("on", True)
 
     async def async_turn_on(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Enable anti-grippage."""
-        await self._runtime.engine.set_setup_value(
+        await self._runtime.session.writes.set_setup_value(
             self._dev_id, self._ref, "anti_grippage", "on"
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
         """Disable anti-grippage."""
-        await self._runtime.engine.set_setup_value(
+        await self._runtime.session.writes.set_setup_value(
             self._dev_id, self._ref, "anti_grippage", "off"
         )

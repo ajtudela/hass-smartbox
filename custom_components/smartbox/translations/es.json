@@ -112,6 +112,9 @@
       "ventilation": {
         "name": "Ventilación"
       },
+      "heating": {
+        "name": "Calefacción"
+      },
       "resistor": {
         "name": "Resistencia de calefacción"
       }
@@ -172,6 +175,9 @@
       },
       "actual_duty_cycle": {
         "name": "Ciclo de trabajo real"
+      },
+      "temperature_offset": {
+        "name": "Desplazamiento de temperatura"
       },
       "power_level_limit": {
         "name": "Límite de nivel de potencia"
@@ -346,9 +352,6 @@
     }
   },
   "exceptions": {
-    "ws_user_unsupported": {
-      "message": "El servidor API de este distribuidor no es compatible con el transporte websocket que esta integración requiere: {error}"
-    },
     "preset_mode_unsupported": {
       "message": "Este termostato no admite modos predefinidos"
     },

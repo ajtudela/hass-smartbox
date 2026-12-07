@@ -135,7 +135,7 @@ async def test_system_health_a_hanging_account_keeps_the_other(hass, monkeypatch
     async def hang():
         await asyncio.sleep(60)
 
-    hanging.client.get_api_version = AsyncMock(side_effect=hang)
+    hanging.session.api_version = AsyncMock(side_effect=hang)
     _loaded_entry(hass, "Cabin", hanging)
     monkeypatch.setattr(
         "custom_components.smartbox.system_health._API_FACT_TIMEOUT", 0.05
@@ -191,8 +191,8 @@ def _fake_runtime(url: str, version: str, health: str) -> SimpleNamespace:
     """Build the runtime surface system health reads."""
     major, minor, subminor, commit = version.split(".")
     return SimpleNamespace(
-        client=SimpleNamespace(
-            get_api_version=AsyncMock(
+        session=SimpleNamespace(
+            api_version=AsyncMock(
                 return_value={
                     "major": int(major),
                     "minor": int(minor),
@@ -201,6 +201,7 @@ def _fake_runtime(url: str, version: str, health: str) -> SimpleNamespace:
                 }
             ),
             health_check=AsyncMock(return_value={"message": health}),
+            close=AsyncMock(),
         ),
         identity=SimpleNamespace(
             devices=[
@@ -213,8 +214,6 @@ def _fake_runtime(url: str, version: str, health: str) -> SimpleNamespace:
             resume=MagicMock(),
             close=MagicMock(),
         ),
-        engine=SimpleNamespace(stop=AsyncMock()),
-        transport=SimpleNamespace(close=AsyncMock()),
     )
 
 

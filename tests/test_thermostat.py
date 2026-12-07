@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.climate import HVACAction, HVACMode
@@ -21,6 +22,9 @@ from smartbox.protocol import (
     TransportUnavailableError,
 )
 
+if TYPE_CHECKING:
+    from custom_components.smartbox.identity import SmartboxNodeInfo
+
 from custom_components.smartbox.climate import (
     SmartboxHeater,
     SmartboxThermostat,
@@ -29,7 +33,15 @@ from custom_components.smartbox.climate import (
 from custom_components.smartbox.sensor import ThermostatScheduleSensor
 from custom_components.smartbox.switch import AntiGrippageSwitch
 from tests.mocks import get_entity_id_from_unique_id
-from tests.stack import NoopFanout, engine_with_node, seed_stack
+from tests.stack import (
+    NoopFanout,
+    engine_with_node,
+    make_device,
+    make_node,
+    node_with,
+    seed_stack,
+    session_for,
+)
 
 DEV = "device_1"
 ADDR = 0
@@ -72,23 +84,26 @@ class _Host:
         return {"prog": {}}
 
 
-def _node() -> MagicMock:
-    """Build a wire-faithful thermostat node stub for platform-level tests."""
-    node = MagicMock()
-    node.node_type = "thm"
-    node.name = "Thermostat"
-    node.node_id = f"{DEV}_{ADDR}"
-    node.addr = ADDR
-    node.dev_id = DEV
-    node.setup = dict(SETUP)
-    node.reseller = SimpleNamespace(web_url="https://web_url/", name="Test API name")
-    node.home_id = "home_1"
-    node.pid = "0109"
-    node.hw_version = "hw"
-    node.supported_wire_type = True
-    node.heater_node = False
-    node.boost_available = False
-    return node
+_DEVICE = make_device(
+    dev_id=DEV,
+    name="Box",
+    home_id="home_1",
+    reseller=SimpleNamespace(web_url="https://web_url/", name="Test API name"),
+)
+
+
+def _node() -> SmartboxNodeInfo:
+    """Build a wire-faithful thermostat node view for platform-level tests."""
+    return make_node(
+        _DEVICE,
+        node_type="thm",
+        addr=ADDR,
+        name="Thermostat",
+        pid="0109",
+        fw_version="1.9",
+        setup=SETUP,
+        status=STATUS,
+    )
 
 
 def _thermostat(status=None, setup=None, *, host=None) -> SmartboxThermostat:
@@ -103,10 +118,12 @@ def _thermostat(status=None, setup=None, *, host=None) -> SmartboxThermostat:
         setup=setup,
         host=host or _Host(),
     )
-    node = _node()
-    node.setup = setup
+    node = node_with(_node(), setup=setup, status=status)
     return SmartboxThermostat(
-        node, MagicMock(), SimpleNamespace(engine=engine), NoopFanout()
+        node,
+        MagicMock(),
+        SimpleNamespace(session=session_for(engine, node)),
+        NoopFanout(),
     )
 
 
@@ -121,11 +138,7 @@ def test_climate_platform_builds_a_thermostat() -> None:
 
 def test_climate_platform_builds_a_heater_for_thm_28() -> None:
     """PID 28 is the htr-family floor thermostat and uses the heater surface."""
-    node = _node()
-    node.pid = "0128"
-    node.thermostat_surface = False
-    node.heater_surface = True
-    node.boost_available = False
+    node = node_with(_node(), pid="0128")
     runtime = SimpleNamespace(services=SimpleNamespace(climate=[]))
     groups = _build_node_climate(node, MagicMock(), runtime, NoopFanout())
     entity = groups[0][0][0]
@@ -209,7 +222,7 @@ async def test_setpoint_and_mode_writes_use_the_thm_status_path() -> None:
         assert host.posts[1][0].endswith(f"devs/{DEV}/thm/{ADDR}/status")
         assert host.posts[1][1] == {"mode": "manual"}
     finally:
-        await thermostat._runtime.engine.stop()
+        await thermostat._runtime.session.close()
 
 
 async def test_turn_off_writes_off() -> None:
@@ -219,7 +232,7 @@ async def test_turn_off_writes_off() -> None:
         await thermostat.async_turn_off()
         assert host.posts[-1][1] == {"mode": "off"}
     finally:
-        await thermostat._runtime.engine.stop()
+        await thermostat._runtime.session.close()
 
 
 async def test_turn_on_writes_auto_like_the_app_on_mode() -> None:
@@ -230,7 +243,7 @@ async def test_turn_on_writes_auto_like_the_app_on_mode() -> None:
         # ThermostatController's ON maps to getDefaultMode(); AUTO is offered.
         assert host.posts[-1][1] == {"mode": "auto"}
     finally:
-        await thermostat._runtime.engine.stop()
+        await thermostat._runtime.session.close()
 
 
 async def test_turn_on_cold_load_writes_auto() -> None:
@@ -244,7 +257,7 @@ async def test_turn_on_cold_load_writes_auto() -> None:
         await thermostat.async_turn_on()
         assert host.posts[-1][1] == {"mode": "auto"}
     finally:
-        await thermostat._runtime.engine.stop()
+        await thermostat._runtime.session.close()
 
 
 async def test_set_temperature_without_a_value_is_a_noop() -> None:
@@ -254,12 +267,11 @@ async def test_set_temperature_without_a_value_is_a_noop() -> None:
         await thermostat.async_set_temperature()
         assert host.posts == []
     finally:
-        await thermostat._runtime.engine.stop()
+        await thermostat._runtime.session.close()
 
 
 def test_load_type_falls_back_to_the_discovery_setup() -> None:
-    thermostat = _thermostat(setup={})
-    thermostat._node.setup = {"type": "cold"}
+    thermostat = _thermostat(setup={"type": "cold"})
     assert thermostat._load_type == "cold"
 
 
@@ -274,7 +286,7 @@ async def test_modified_auto_span_does_not_change_the_thm_setpoint_body() -> Non
         await thermostat.async_set_temperature(temperature=21.0)
         assert host.posts[-1][1] == {"stemp": "21.0", "units": "C"}
     finally:
-        await thermostat._runtime.engine.stop()
+        await thermostat._runtime.session.close()
 
 
 def test_blank_status_has_no_action_or_attributes() -> None:
@@ -646,25 +658,32 @@ def test_thermostat_schedule_empty_day_falls_back_to_previous_day(monkeypatch):
 async def test_thermostat_schedule_write_uses_the_thermostat_op():
     prog = {"1": [{"m": 360, "t": 19.0}]}
     sensor = _thermostat_schedule_sensor(prog)
-    sensor._runtime.engine.set_thermostat_prog = AsyncMock()
+    sensor._runtime.session.writes.set_thermostat_prog = AsyncMock()
     sensor.async_write_ha_state = MagicMock()
     await sensor.async_set_thermostat_schedule(prog)
-    sensor._runtime.engine.set_thermostat_prog.assert_awaited_once_with(
+    sensor._runtime.session.writes.set_thermostat_prog.assert_awaited_once_with(
         DEV, NodeRef("thm", "0"), prog, "C"
     )
 
 
 async def test_anti_grippage_switch_reads_and_writes_the_setup_string():
     switch = object.__new__(AntiGrippageSwitch)
-    switch._node = SimpleNamespace(setup={"anti_grippage": "on"})
+    switch._node = make_node(
+        make_device(dev_id=DEV),
+        node_type="thm",
+        pid="0109",
+        fw_version="1.9",
+        setup={"anti_grippage": "on"},
+    )
+    switch._runtime_facts = lambda: switch._node.facts
     switch._node_state = lambda: NodeState(setup={"anti_grippage": "on"})
     switch._dev_id = DEV
     switch._ref = NodeRef("thm", "0")
     switch._runtime = MagicMock()
-    switch._runtime.engine.set_setup_value = AsyncMock()
+    switch._runtime.session.writes.set_setup_value = AsyncMock()
     assert switch.is_on is True
     await switch.async_turn_off()
-    switch._runtime.engine.set_setup_value.assert_awaited_once_with(
+    switch._runtime.session.writes.set_setup_value.assert_awaited_once_with(
         DEV, NodeRef("thm", "0"), "anti_grippage", "off"
     )
 
@@ -687,3 +706,55 @@ def test_thermostat_schedule_arms_next_midnight_for_the_new_day():
     assert sensor._next_change(now) == datetime(2026, 11, 23, 0, 0, tzinfo=UTC)
     monkeypatch_now = datetime(2026, 11, 23, 0, 5, tzinfo=UTC)
     assert sensor._scheduled_temperature(monkeypatch_now) == 19.0
+
+
+async def test_thermostat_set_temperature_without_units_raises_translated_error():
+    """Blank or lost thermostat status raises status_unavailable, not KeyError."""
+    entity = _thermostat(status={}, setup={"type": "heat"})
+    with pytest.raises(HomeAssistantError) as err:
+        await entity.async_set_temperature(**{ATTR_TEMPERATURE: 21.0})
+    assert err.value.translation_key == "status_unavailable"
+
+
+async def test_thm_code_28_floor_heater_still_engages_modified_auto(
+    hass, mock_smartbox, config_entry
+):
+    """THM code 28 is a heater surface and keeps the modified_auto override."""
+    mock_smartbox.add_node(
+        "device_1",
+        {
+            "type": "thm",
+            "addr": THM_ADDR,
+            "name": "Floor Heater",
+            "installed": True,
+            "product_id": "01280000",
+            "fw_version": "1.9",
+            "serial_id": "serial_id_thm28",
+        },
+        setup={"units": "C", "modified_auto_span": 60},
+        status={
+            "sync_status": "ok",
+            "mode": "auto",
+            "stemp": "19.0",
+            "mtemp": "19.0",
+            "units": "C",
+            "active": False,
+        },
+        prog={},
+    )
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    _runtime, fake = await seed_stack(hass, mock_smartbox)
+
+    entity_id = get_entity_id_from_unique_id(
+        hass, "climate", f"device_1_{THM_ADDR}_thermostat"
+    )
+    await hass.services.async_call(
+        "climate",
+        "set_temperature",
+        {ATTR_ENTITY_ID: entity_id, ATTR_TEMPERATURE: 21.5},
+        blocking=True,
+    )
+    posts = [(path, body) for method, path, body in fake.requests if method == "POST"]
+    assert posts[-1][0].endswith(f"/thm/{THM_ADDR}/status")
+    assert posts[-1][1] == {"mode": "modified_auto", "stemp": "21.5", "units": "C"}

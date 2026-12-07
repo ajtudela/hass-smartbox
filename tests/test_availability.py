@@ -54,8 +54,8 @@ async def test_feed_outage_makes_every_entity_unavailable(
     assert len(available_before) > 20, "and must not be vacuous"
 
     runtime = config_entry.runtime_data
-    runtime.engine.feed.grace_s = 0.05  # shrink the window for the test
-    await runtime.engine.handle_event(SocketClosed(code=1006))
+    runtime.session.feed.grace_s = 0.05  # shrink the window for the test
+    await runtime.session.ingest_event(SocketClosed(code=1006))
 
     await until(lambda: all(entity.available is False for entity in entities))
     # sanity: the state machine agrees with the property

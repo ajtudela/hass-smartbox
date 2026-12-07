@@ -112,6 +112,9 @@
       "ventilation": {
         "name": "Ventilation"
       },
+      "heating": {
+        "name": "Chauffage"
+      },
       "resistor": {
         "name": "Résistance de chauffage"
       }
@@ -172,6 +175,9 @@
       },
       "actual_duty_cycle": {
         "name": "Cycle de service réel"
+      },
+      "temperature_offset": {
+        "name": "Décalage de température"
       },
       "power_level_limit": {
         "name": "Limite de niveau de puissance"
@@ -346,9 +352,6 @@
     }
   },
   "exceptions": {
-    "ws_user_unsupported": {
-      "message": "Le serveur API de ce revendeur ne prend pas en charge le transport websocket requis par cette intégration : {error}"
-    },
     "preset_mode_unsupported": {
       "message": "Ce thermostat ne prend pas en charge les modes prédéfinis"
     },

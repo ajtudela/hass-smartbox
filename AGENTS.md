@@ -1,6 +1,6 @@
 # AGENTS.md — hass-smartbox
 
-Home Assistant custom integration for Smartbox / Haverland heaters (domain `smartbox`). The stack is three layers: `smartbox.protocol` (wire) → `smartbox.core` (domain state) → the HA adapter. Since `3.1.0-rc.1` the first two live in the separate `smartbox` library and `manifest.json` requires `smartbox>=3.0.0` (published on PyPI); the 3.0.0 release vendored the same code. A development checkout needs the library installed. [ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it works, [CONTRIBUTING.md](CONTRIBUTING.md) is the contributor guide, and `docs/` carries the wire record.
+Home Assistant custom integration for Smartbox / Haverland heaters (domain `smartbox`). The stack is four layers in the separate `smartbox` library: `smartbox.protocol` (wire) → `smartbox.core` (domain state) → `smartbox.device` (decoded controller facts) → `smartbox.session` (composition root) → the HA adapter. `manifest.json` pins a published `smartbox` release; a development checkout needs the library installed. [ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how it works, [CONTRIBUTING.md](CONTRIBUTING.md) is the contributor guide, and `docs/` carries the wire record.
 
 This file is the operating manual for any agent working in this repo.
 

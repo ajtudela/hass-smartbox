@@ -10,6 +10,7 @@ statistics machinery keeps its recorder assertions.
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta
 import logging
 import time
@@ -51,6 +52,7 @@ from smartbox.protocol import (
 )
 from smartbox.protocol.client import SmartboxClient
 from smartbox.protocol.events import SocketClosed
+from smartbox.session import DeviceEntry, NodeEntry
 
 from custom_components.smartbox import sensor as sensor_mod
 from custom_components.smartbox.compat import vol
@@ -66,7 +68,7 @@ from custom_components.smartbox.const import (
     SmartboxNodeType,
 )
 from custom_components.smartbox.history import HistoryImport
-from custom_components.smartbox.identity import SmartboxNodeInfo
+from custom_components.smartbox.identity import SmartboxDeviceInfo, SmartboxNodeInfo
 from custom_components.smartbox.mapping import rtc_time_to_datetime
 from custom_components.smartbox.sensor import (
     BoostEndTimeSensor,
@@ -95,7 +97,7 @@ from tests.mocks import (
     get_sensor_entity_name,
     is_heater_node,
 )
-from tests.stack import push_status, seed_stack
+from tests.stack import make_device, make_node, node_with, push_status, seed_stack
 from tests.test_utils import (
     assert_no_log_errors,
     convert_temp,
@@ -138,6 +140,28 @@ def _enable_clock_drift_sensor(hass, config_entry, mock_device):
             get_clock_drift_sensor_entity_name(mock_device)
         ),
         disabled_by=None,
+    )
+
+
+_SENSOR_DEVICE = make_device(dev_id="dev", name="Box")
+
+
+def _node_view(
+    node_type: str,
+    *,
+    pid: str | None = None,
+    setup: dict | None = None,
+    status: dict | None = None,
+) -> SmartboxNodeInfo:
+    return make_node(
+        _SENSOR_DEVICE,
+        node_type=node_type,
+        addr=1,
+        name="Node",
+        pid=pid,
+        fw_version="1.9",
+        setup=setup,
+        status=status,
     )
 
 
@@ -466,17 +490,7 @@ async def test_basic_charge_level(hass, mock_smartbox, config_entry):
 
 def test_water_storage_is_not_a_charging_service_target():
     """Water storage omits the charging schedule target; storage keeps it."""
-    node = SimpleNamespace(
-        node_type="acm",
-        supported_wire_type=True,
-        heater_surface=False,
-        thermostat_surface=False,
-        heater_node=True,
-        boost_available=False,
-        pid="082A0000",
-        version={"pid": "082A0000"},
-        setup={},
-    )
+    node = _node_view("acm", pid="082A0000")
     runtime = SimpleNamespace(services=ServiceTargets())
     with (
         patch.object(sensor_mod, "PowerSensor"),
@@ -487,8 +501,7 @@ def test_water_storage_is_not_a_charging_service_target():
         sensor_mod._build_node_sensors(node, MagicMock(), runtime, MagicMock())
     assert runtime.services.charging == []
 
-    node.pid = "08140000"
-    node.version = {"pid": "08140000"}
+    node = node_with(node, pid="08140000")
     with (
         patch.object(sensor_mod, "PowerSensor"),
         patch.object(sensor_mod, "TotalConsumptionSensor"),
@@ -502,8 +515,7 @@ def test_water_storage_is_not_a_charging_service_target():
 def test_charge_level_sensor_model_1c():
     """The Helki storage controllers use current_charge_per."""
     sensor = object.__new__(ChargeLevelSensor)
-    sensor._node = MagicMock()
-    sensor._node.pid = "081C0000"
+    sensor._node = _node_view("acm", pid="081C0000")
     sensor._node_state = lambda: NodeState(
         status={"current_charge_per": 75, "charge_level": 3}
     )
@@ -512,13 +524,13 @@ def test_charge_level_sensor_model_1c():
     sensor._node_state = lambda: NodeState(status={"charge_level": 3})
     assert sensor.native_value is None
 
-    sensor._node.pid = "082E0000"
+    sensor._node = node_with(sensor._node, pid="082E0000")
     sensor._node_state = lambda: NodeState(
         status={"current_charge_per": 75, "charge_level": 3}
     )
     assert sensor.native_value == 75
 
-    sensor._node.pid = "08990000"
+    sensor._node = node_with(sensor._node, pid="08990000")
     sensor._node_state = lambda: NodeState(
         status={"current_charge_per": 75, "charge_level": 3}
     )
@@ -528,8 +540,7 @@ def test_charge_level_sensor_model_1c():
 def test_charge_level_sensor_elnur_code_14_scales_stepped_level():
     """Elnur storage code 14 reports charge_level in 0..5 steps."""
     sensor = object.__new__(ChargeLevelSensor)
-    sensor._node = MagicMock()
-    sensor._node.pid = "08140000"
+    sensor._node = _node_view("acm", pid="08140000")
     sensor._node_state = lambda: NodeState(
         status={"current_charge_per": 75, "charge_level": 3}
     )
@@ -543,9 +554,23 @@ def test_charge_level_sensor_prefers_live_version_slot():
     """The live version slot overrides the discovery PID; empty falls back."""
     sensor = object.__new__(ChargeLevelSensor)
     sensor._node = SmartboxNodeInfo(
-        device=MagicMock(),
-        node_info={"type": "acm", "addr": 1},
-        version={"pid": "0217"},
+        entry=NodeEntry(
+            dev_id="dev",
+            node_type="acm",
+            addr=1,
+            name="Node",
+            version={"pid": "0217"},
+        ),
+        device=SmartboxDeviceInfo(
+            DeviceEntry(
+                dev_id="dev",
+                home_id=None,
+                name="Box",
+                model_id=None,
+                sw_version=None,
+                serial_number=None,
+            )
+        ),
     )
     sensor._node_state = lambda: NodeState(
         status={"current_charge_per": 75, "charge_level": 3},
@@ -563,8 +588,7 @@ def test_charge_level_sensor_prefers_live_version_slot():
 def test_charge_level_sensor_lost_body_renders_unknown():
     """A lost body renders None (unknown), never a stale 0 (climate round's rule)."""
     sensor = object.__new__(ChargeLevelSensor)
-    sensor._node = MagicMock()
-    sensor._node.get_model_code.return_value = "1C"
+    sensor._node = _node_view("acm", pid="081C0000")
     sensor._node_state = lambda: NodeState(status={"sync_status": "lost"})
     assert sensor.native_value is None
 
@@ -572,12 +596,7 @@ def test_charge_level_sensor_lost_body_renders_unknown():
 def test_schedule_profiles_follow_a_late_version_pid():
     """A version frame supplies the PID a failed discovery read missed."""
     sensor = object.__new__(ScheduleSensor)
-    sensor._node = SimpleNamespace(
-        node_type="acm",
-        pid=None,
-        version={},
-        setup={"operational_mode": 0},
-    )
+    sensor._node = _node_view("acm", pid=None, setup={"operational_mode": 0})
     sensor._node_state = lambda: NodeState(
         status={"units": "C"},
         setup={"operational_mode": 0},
@@ -604,8 +623,12 @@ def test_power_sensor_lost_body_renders_unknown():
 def test_power_sensor_active_body_without_power_reads_zero():
     """The app's active-path power read treats a missing field as zero."""
     sensor = object.__new__(PowerSensor)
-    sensor._node = MagicMock()
-    sensor._node.node_type = SmartboxNodeType.HTR
+    sensor._node = make_node(
+        make_device(),
+        node_type=SmartboxNodeType.HTR,
+        pid="04020000",
+        fw_version="1.9",
+    )
     sensor._pmo_power = None
     sensor._node_state = lambda: NodeState(status={"sync_status": "ok", "active": True})
     assert sensor.native_value == 0
@@ -618,6 +641,12 @@ def test_power_sensor_active_body_without_power_reads_zero():
 def test_node_sensor_locked_attribute_omitted_when_absent():
     """The ``locked`` attribute key appears only when the wire carried it."""
     sensor = object.__new__(SmartboxNodeSensorEntity)
+    sensor._node = make_node(
+        make_device(),
+        node_type=SmartboxNodeType.HTR,
+        pid="04020000",
+        fw_version="1.9",
+    )
     sensor._node_state = lambda: NodeState(status={"stemp": "20.0", "units": "C"})
     assert sensor.extra_state_attributes == {}
     sensor._node_state = lambda: NodeState(status={"locked": True})
@@ -660,6 +689,7 @@ async def test_update_statistics_start(hass, mock_smartbox, config_entry):
             },
         )
         assert mock_import_statistics.called
+        sensor._recorder().async_block_till_done.assert_awaited_once()
 
 
 async def test_update_statistics_without_a_recorder_defers_the_import(
@@ -1229,7 +1259,9 @@ def _consumption_sensor(
     sensor.hass = hass
     sensor.entity_id = "sensor.test_total_consumption"
     if recorder_available:
-        sensor._recorder_available = lambda: True
+        recorder = MagicMock()
+        recorder.async_block_till_done = AsyncMock()
+        sensor._recorder = lambda: recorder
     return sensor
 
 
@@ -1238,14 +1270,14 @@ async def test_async_update_pmo_only_polls_pmo_nodes(hass, mock_smartbox, config
     sensor, client = _power_sensor(hass, config_entry, SmartboxNodeType.PMO)
     with patch.object(sensor, "async_write_ha_state") as mock_write_ha_state:
         await sensor._async_update_pmo(None)
-        client.get_node_power.assert_called_once()
+        client.node_power.assert_called_once()
         assert sensor.native_value == 850
         mock_write_ha_state.assert_called_once()
 
     sensor, client = _power_sensor(hass, config_entry, SmartboxNodeType.HTR)
     with patch.object(sensor, "async_write_ha_state") as mock_write_ha_state:
         await sensor._async_update_pmo(None)
-        client.get_node_power.assert_not_called()
+        client.node_power.assert_not_called()
         mock_write_ha_state.assert_not_called()
 
 
@@ -1269,7 +1301,7 @@ async def test_async_update_pmo_poll_failure_unavailable(
     """
     sensor, client = _power_sensor(hass, config_entry, SmartboxNodeType.PMO)
     sensor._node_state = lambda: NodeState(status={"sync_status": "ok"}, available=True)
-    client.get_node_power = AsyncMock(side_effect=error)
+    client.node_power = AsyncMock(side_effect=error)
 
     with patch.object(sensor, "async_write_ha_state") as mock_write_ha_state:
         await sensor._async_update_pmo(None)  # must not raise
@@ -1286,15 +1318,13 @@ async def test_async_update_pmo_recovers_on_the_next_good_poll(
     # a node the engine reports available, so `available` tracks the poll
     # and not the harness-less base entity
     sensor._node_state = lambda: NodeState(status={"sync_status": "ok"}, available=True)
-    client.get_node_power = AsyncMock(
-        side_effect=SmartboxError("malformed /power payload")
-    )
+    client.node_power = AsyncMock(side_effect=SmartboxError("malformed /power payload"))
 
     with patch.object(sensor, "async_write_ha_state"):
         await sensor._async_update_pmo(None)
     assert sensor.available is False
 
-    client.get_node_power = AsyncMock(return_value=850)
+    client.node_power = AsyncMock(return_value=850)
     with patch.object(sensor, "async_write_ha_state"):
         await sensor._async_update_pmo(None)
     assert sensor.available is True
@@ -1321,7 +1351,7 @@ async def test_feed_outage_renders_everything_unavailable(
 
     runtime = runtime_of(hass)
     # shrink the grace window for the test (the live default is 10 s)
-    runtime.engine.feed.grace_s = 0.05
+    runtime.session.feed.grace_s = 0.05
 
     mock_device = (await mock_smartbox.session.get_devices())[0]
     mock_node = next(
@@ -1334,7 +1364,7 @@ async def test_feed_outage_renders_everything_unavailable(
     numeric_state(hass, temp_id)
     assert hass.states.get(connected_id).state == "on"
 
-    await runtime.engine.handle_event(SocketClosed(code=1006))
+    await runtime.session.ingest_event(SocketClosed(code=1006))
     await until(lambda: hass.states.get(temp_id).state == STATE_UNAVAILABLE)
     assert hass.states.get(connected_id).state == STATE_UNAVAILABLE
 
@@ -1350,7 +1380,7 @@ async def test_feed_outage_renders_everything_unavailable(
         {**status, "mtemp": "19.1"},
     )
     await until(lambda: hass.states.get(temp_id).state != STATE_UNAVAILABLE)
-    assert runtime.engine.feed.available is True
+    assert runtime.session.feed.available is True
 
 
 # --- entity lifecycle (removal) ---
@@ -1418,10 +1448,10 @@ def _power_sensor(hass, config_entry, node_type):
     node = MagicMock()
     node.node_type = node_type
     runtime = MagicMock()
-    runtime.client.get_node_power = AsyncMock(return_value=850)
+    runtime.session.node_power = AsyncMock(return_value=850)
     sensor = PowerSensor(node, config_entry, runtime, MagicMock())
     sensor.hass = hass
-    return sensor, runtime.client
+    return sensor, runtime.session
 
 
 async def test_adjust_short_term_statistics(hass, mock_smartbox, config_entry):
@@ -1487,7 +1517,14 @@ async def test_adjust_short_term_statistics_no_adjustment(
 
 
 async def test_native_value_boost_end_time_sensor(hass, mock_smartbox, config_entry):
-    sensor = BoostEndTimeSensor(MagicMock(), config_entry, MagicMock(), MagicMock())
+    node = make_node(
+        make_device(),
+        node_type=SmartboxNodeType.HTR,
+        pid="04020000",
+        fw_version="1.9",
+    )
+    sensor = BoostEndTimeSensor(node, config_entry, MagicMock(), MagicMock())
+    sensor._runtime_facts = lambda: node.facts.with_state(sensor._node_state())
     sensor.hass = hass
 
     # boost_end_min is the home-local minute of the day at which boost ends
@@ -1790,7 +1827,7 @@ async def test_total_consumption_failing_samples_unavailable(
     node = MagicMock()
     runtime = MagicMock()
     # a node the engine reports available (the mock default would not)
-    runtime.engine.node.return_value = NodeState(available=True)
+    runtime.session.node.return_value = NodeState(available=True)
     sensor = TotalConsumptionSensor(node, config_entry, runtime, MagicMock())
     sensor.hass = hass
     sensor.entity_id = "sensor.test_total_consumption"
@@ -1922,7 +1959,9 @@ async def test_accumulator_counters_rows_reach_the_energy_sensor(hass, config_en
     sensor = _consumption_sensor(hass, config_entry)
     rows = [{"t": 1739966400, "counters": [2400, 120, 30, 5], "valley": False}]
     with patch.object(
-        sensor._runtime.client, "get_node_samples", new=AsyncMock(return_value=rows)
+        sensor._runtime.session,
+        "node_samples",
+        new=AsyncMock(return_value=rows),
     ):
         samples = await sensor._get_samples(0, 999)
     assert samples == [{"t": 1739966400.0, "counter": 2400.0}]
@@ -1960,10 +1999,17 @@ async def test_a_failing_first_import_is_not_retried_on_every_tick(hass, config_
 def test_temperature_and_duty_sensors_render_malformed_values_unknown():
     """Malformed wire strings read as None instead of raising from a property."""
     temp = object.__new__(TemperatureSensor)
+    temp._node = make_node(
+        make_device(),
+        node_type=SmartboxNodeType.HTR,
+        pid="04020000",
+        fw_version="1.9",
+    )
     temp._node_state = lambda: NodeState(status={"mtemp": "bad"})
     assert temp.native_value is None
 
     duty = object.__new__(DutyCycleSensor)
+    duty._node = temp._node
     duty._node_state = lambda: NodeState(status={"duty": "bad"})
     assert duty.native_value is None
 
@@ -1971,8 +2017,12 @@ def test_temperature_and_duty_sensors_render_malformed_values_unknown():
 def test_power_sensor_renders_malformed_power_unknown():
     """A malformed power value reads as None when the heater is active."""
     sensor = object.__new__(PowerSensor)
-    sensor._node = MagicMock()
-    sensor._node.node_type = SmartboxNodeType.HTR
+    sensor._node = make_node(
+        make_device(),
+        node_type=SmartboxNodeType.HTR,
+        pid="04020000",
+        fw_version="1.9",
+    )
     sensor._pmo_power = None
     sensor._node_state = lambda: NodeState(
         status={"sync_status": "ok", "active": True, "power": "bad"}
@@ -1983,14 +2033,13 @@ def test_power_sensor_renders_malformed_power_unknown():
 def test_charge_level_renders_malformed_values_unknown():
     """Both charge fields parse defensively."""
     sensor = object.__new__(ChargeLevelSensor)
-    sensor._node = MagicMock()
-    sensor._node.pid = "081C0000"
+    sensor._node = _node_view("acm", pid="081C0000")
     sensor._node_state = lambda: NodeState(
         status={"current_charge_per": "bad", "charge_level": 3}
     )
     assert sensor.native_value is None
 
-    sensor._node.pid = "08990000"
+    sensor._node = node_with(sensor._node, pid="08990000")
     sensor._node_state = lambda: NodeState(status={"charge_level": "bad"})
     assert sensor.native_value is None
 
@@ -1998,8 +2047,12 @@ def test_charge_level_renders_malformed_values_unknown():
 def test_htr_mod_power_uses_the_configured_rated_power():
     """HaverlandHtrModController.getPower() returns setup.power, not status."""
     sensor = object.__new__(PowerSensor)
-    sensor._node = MagicMock()
-    sensor._node.node_type = SmartboxNodeType.HTR_MOD
+    sensor._node = make_node(
+        make_device(),
+        node_type=SmartboxNodeType.HTR_MOD,
+        pid="000A0000",
+        fw_version="1.9",
+    )
     sensor._pmo_power = None
     sensor._node_state = lambda: NodeState(
         status={"active": True, "power": "1"},
@@ -2143,11 +2196,17 @@ async def test_schedule_resolution_attributes_and_entity_validation(
     )
 
     def only_setup(setup, prog=None):
-        return patch.object(
-            sensor,
-            "_node_state",
-            return_value=NodeState(available=True, setup=setup, prog=prog),
+        state = NodeState(available=True, setup=setup, prog=prog)
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(sensor, "_node_state", return_value=state))
+        stack.enter_context(
+            patch.object(
+                sensor,
+                "_runtime_facts",
+                lambda: sensor._node.facts.with_state(state),
+            )
         )
+        return stack
 
     # Both setup keys the vendor app reads are accepted, top level first.
     with only_setup({"factory_options": {"prog_resolution": 1}}, {"0": [1] * 24}):
@@ -2324,9 +2383,7 @@ def test_schedule_state_reports_the_device_profile(monkeypatch, selected, expect
         lambda: datetime(2026, 11, 23, 5, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE),
     )
     sensor = object.__new__(ScheduleSensor)
-    sensor._node = SimpleNamespace(
-        node_type=SmartboxNodeType.HTR_MOD, pid="010A", version={}, setup={}
-    )
+    sensor._node = _node_view("htr_mod", pid="010A")
     sensor._node_state = lambda: NodeState(
         status={"selected_temp": selected}, prog={"1": [2] * 24}
     )
@@ -2345,9 +2402,7 @@ def test_schedule_state_falls_back_to_the_programme(monkeypatch, selected):
         lambda: datetime(2026, 11, 23, 5, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE),
     )
     sensor = object.__new__(ScheduleSensor)
-    sensor._node = SimpleNamespace(
-        node_type=SmartboxNodeType.HTR_MOD, pid="010A", version={}, setup={}
-    )
+    sensor._node = _node_view("htr_mod", pid="010A")
     status = {} if selected is None else {"selected_temp": selected}
     sensor._node_state = lambda: NodeState(status=status, prog={"1": [3] * 24})
     sensor._profiles = ("off", "frost", "eco", "comfort")
@@ -2366,9 +2421,7 @@ def test_schedule_state_uses_the_reviewed_htr_mod_code_on_an_htr_wire(
         lambda: datetime(2026, 11, 23, 5, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE),
     )
     sensor = object.__new__(ScheduleSensor)
-    sensor._node = SimpleNamespace(
-        node_type="htr", pid="010A0000", version={}, setup={}
-    )
+    sensor._node = _node_view("htr", pid="010A0000")
     sensor._node_state = lambda: NodeState(
         status={"selected_temp": "eco"}, prog={"1": [3] * 24}
     )

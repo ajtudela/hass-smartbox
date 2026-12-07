@@ -30,34 +30,25 @@ from typing import TYPE_CHECKING, Literal, cast
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
-from smartbox.core.state import (
-    DeviceRemoved,
-    NodeAdded,
-    NodeChange,
-    NodeRemoved,
-    node_key,
-)
+from smartbox.core import NodeChange, node_device_id, node_key
 from smartbox.device.codes import product_code
 from smartbox.protocol import timing
-from smartbox.protocol.events import Update
+from smartbox.session import CatalogChanged, CatalogDiff, NodeEntry
 
 from .const import DOMAIN
 from .devices import async_ensure_box_devices
-from .identity import async_discover_identity, async_discover_membership
+from .identity import SmartboxIdentity
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from homeassistant.core import HomeAssistant
-    from smartbox.core.engine import SmartboxEngine
     from smartbox.core.state import Change
-    from smartbox.protocol.client import SmartboxClient
-    from smartbox.protocol.reseller import SmartboxReseller
+    from smartbox.session import MembershipSnapshot, SmartboxSession
 
     from . import SmartboxConfigEntry
     from .entity_builder import EntityBuilder
     from .history import HistoryImport
-    from .identity import SmartboxIdentity, SmartboxMembership
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -165,21 +156,17 @@ class MembershipWatcher:
         self,
         hass: HomeAssistant,
         entry: SmartboxConfigEntry,
-        engine: SmartboxEngine,
+        session: SmartboxSession,
         identity: SmartboxIdentity,
         builder: EntityBuilder,
-        client: SmartboxClient,
-        reseller: SmartboxReseller,
         history: HistoryImport,
     ) -> None:
-        """Seed the known sets from discovery and subscribe to the engine."""
+        """Seed the known sets from discovery and subscribe to the session."""
         self._hass = hass
         self._entry = entry
-        self._engine = engine
+        self._session = session
         self._identity = identity
         self._builder = builder
-        self._client = client
-        self._reseller = reseller
         self._history = history
         self._known_nodes = {node.node_id for node in identity.nodes}
         self._known_devices = {device.dev_id for device in identity.devices}
@@ -189,7 +176,9 @@ class MembershipWatcher:
         self._removal_task: asyncio.Task[None] | None = None
         self._closed = False
         self._suspended = False
-        engine.subscribe(self._on_change)
+        self._refreshing = False
+        self._logged_unconfirmed: set[str] = set()
+        session.subscribe(self._on_change)
 
     @callback
     def async_start(self) -> None:
@@ -207,9 +196,26 @@ class MembershipWatcher:
                 "reconciliation is deferred to a later reload"
             )
             return
-        live = {device.dev_id for device in self._identity.devices} | {
-            node.node_id for node in self._identity.nodes
+        self._sweep_absent(self._identity)
+
+    def _sweep_absent(self, identity: SmartboxIdentity) -> None:
+        """Queue registry entries the latest complete identity no longer holds.
+
+        A catalog diff observed while a refresh is in flight is ignored by
+        ``_on_change``; this sweep is the backstop that still catches a node
+        removed during that window. Pending additions are not stale.
+        """
+        if not identity.complete or not identity.devices:
+            return
+        live = {device.dev_id for device in identity.devices} | {
+            node.node_id for node in identity.nodes
         }
+        # A REST snapshot can be stale while the websocket is already carrying
+        # frames for the node. Live engine evidence wins over an absent snapshot
+        # entry; setup-time leftovers have no engine state and still sweep.
+        for dev_id, device in self._session.world.devices.items():
+            live.add(dev_id)
+            live.update(node_device_id(dev_id, key) for key in device.node_states)
         registry = dr.async_get(self._hass)
         for device_entry in dr.async_entries_for_config_entry(
             registry, self._entry.entry_id
@@ -222,6 +228,8 @@ class MembershipWatcher:
             if not identifiers or identifiers & live:
                 continue
             identifier = min(identifiers)
+            if identifier in self._pending:
+                continue
             self._add_removal(
                 identifier=identifier,
                 dev_id="",
@@ -235,55 +243,88 @@ class MembershipWatcher:
         """Registry identifiers the latest membership evidence holds."""
         return frozenset(self._known_nodes | self._known_devices)
 
-    async def _on_change(self, change: Change) -> None:
-        """Queue a removal, cancel one, or materialize a new node."""
-        if self._closed:
+    async def _on_change(self, change: Change | CatalogChanged) -> None:
+        """Reconcile entity/device lifecycle from catalog membership diffs."""
+        if self._closed or not isinstance(change, CatalogChanged):
             return
-        if isinstance(change, NodeRemoved):
-            self._queue_node_removal(change)
+        if self._refreshing:
+            self._handle_refresh_diff(change.diff)
             return
-        if isinstance(change, DeviceRemoved):
-            self._queue_box_removal(change.dev_id)
-            return
-        if not isinstance(change, NodeAdded):
-            return
+        diff = change.diff
+        for device in diff.devices_added:
+            self._cancel_removal(device.dev_id)
+        for node in diff.nodes_added:
+            if self._queue_new_node(node):
+                self._schedule_refresh()
+        for dev_id, key in diff.nodes_removed:
+            self._queue_node_removal(dev_id, key)
+        for dev_id in diff.devices_removed:
+            self._queue_box_removal(dev_id)
+
+    def _handle_refresh_diff(self, diff: CatalogDiff) -> None:
+        """Queue additions and removals observed during an in-flight refresh.
+
+        A refresh's own diff must not schedule another refresh. Its removals
+        are queued because the post-refresh sweep only sees the new REST
+        identity, which can still list a member the live engine already
+        removed; a queued removal is idempotent and is cancelled by the next
+        present evidence.
+        """
+        for node in diff.nodes_added:
+            self._cancel_removal(node.node_id)
+            self._cancel_removal(node.dev_id)
+            # Queue the addition now. Waiting for a successful refresh would
+            # lose it if the refresh exhausts its retries.
+            self._queue_new_node(node)
+        for dev_id, key in diff.nodes_removed:
+            self._queue_node_removal(dev_id, key)
+        for dev_id in diff.devices_removed:
+            self._queue_box_removal(dev_id)
+
+    def _queue_new_node(self, node: NodeEntry) -> bool:
+        """Record a genuinely new node as pending; True when it needs a refresh."""
+        node_id = node.node_id
         # A node of a box proves the box is still a member: cancel both the
-        # node's and the box's pending removal before the addition logic.
-        self._cancel_removal(change.node_id)
-        self._cancel_removal(change.dev_id)
-        node_id = change.node_id
+        # node's and the box's pending removal before adding.
+        self._cancel_removal(node_id)
+        self._cancel_removal(node.dev_id)
         if node_id in self._known_nodes or node_id in self._pending:
-            # The first snapshot reports every known node too; setup's
-            # membership is the baseline, so only genuinely new keys count.
-            return
-        label = change.name or change.node_key
-        if change.dev_id not in self._known_devices:
-            label = f"{label} ({change.dev_id})"
+            return False
+        label = node.name or node.node_key
+        if node.dev_id not in self._known_devices:
+            label = f"{label} ({node.dev_id})"
         self._pending[node_id] = _PendingNode(
             label=_bounded_label(label),
-            dev_id=change.dev_id,
-            node_key=change.node_key,
+            dev_id=node.dev_id,
+            node_key=node.node_key,
         )
         _LOGGER.debug(
             "New Smartbox node %s detected; refreshing identity",
             _bounded_label(node_id),
         )
-        self._schedule_refresh()
+        return True
 
-    def _queue_node_removal(self, change: NodeRemoved) -> None:
+    def _reconcile_refreshed(self, identity: SmartboxIdentity) -> bool:
+        """Apply a refreshed identity to the known sets and stale sweep."""
+        resolved = self._reconcile(identity)
+        self._sweep_absent(identity)
+        return resolved
+
+    def _queue_node_removal(self, dev_id: str, key: str) -> None:
         """Start (or leave alone) a candidate for a node that left a list."""
+        node_id = node_device_id(dev_id, key)
         registry = dr.async_get(self._hass)
         device = _device_by_identifier(
-            registry, (DOMAIN, change.node_id), self._entry.entry_id
+            registry, (DOMAIN, node_id), self._entry.entry_id
         )
         if device is None:
             return
         self._add_removal(
-            identifier=change.node_id,
-            dev_id=change.dev_id,
-            node_key=change.node_key,
+            identifier=node_id,
+            dev_id=dev_id,
+            node_key=key,
             kind="node",
-            label=device.name_by_user or device.name or change.node_id,
+            label=device.name_by_user or device.name or node_id,
         )
 
     def _queue_box_removal(self, dev_id: str) -> None:
@@ -369,7 +410,7 @@ class MembershipWatcher:
             failures = 0
             while self._removals and not self._closed:
                 try:
-                    membership = await async_discover_membership(self._client)
+                    membership = await self._session.read_membership()
                 except asyncio.CancelledError:
                     raise
                 except Exception as ex:  # noqa: BLE001 - a failed read removes nothing
@@ -412,8 +453,12 @@ class MembershipWatcher:
         )
         return True
 
-    async def _apply_membership(self, membership: SmartboxMembership) -> None:
+    async def _apply_membership(self, membership: MembershipSnapshot) -> None:
         """Resolve every candidate against one full membership read."""
+        if not membership.dev_ids and not membership.node_ids:
+            # An empty read is not evidence that the account is empty; the
+            # next confirmation retries instead of removing every candidate.
+            return
         # Boxes first: a confirmed box removes its node devices in one sweep,
         # so their own candidates are then already gone.
         ordered = sorted(
@@ -431,9 +476,10 @@ class MembershipWatcher:
                 continue
             await self._remove_candidate(candidate)
 
-    @staticmethod
     def _is_unconfirmed(
-        candidate: _RemovalCandidate, membership: SmartboxMembership
+        self,
+        candidate: _RemovalCandidate,
+        membership: MembershipSnapshot,
     ) -> bool:
         """Whether the candidate's box list was not fully parsed."""
         dev_id = candidate.dev_id
@@ -441,10 +487,19 @@ class MembershipWatcher:
             dev_id, _separator, tail = candidate.identifier.rpartition("_")
             if not tail.isdigit():
                 return False
-        return dev_id in membership.unconfirmed_dev_ids
+        if dev_id not in membership.unconfirmed_dev_ids:
+            return False
+        if dev_id not in self._logged_unconfirmed:
+            self._logged_unconfirmed.add(dev_id)
+            _LOGGER.warning(
+                "Smartbox membership for %r could not be fully parsed; "
+                "removal confirmation is deferred",
+                _bounded_label(dev_id),
+            )
+        return True
 
     async def _handle_present(
-        self, candidate: _RemovalCandidate, membership: SmartboxMembership
+        self, candidate: _RemovalCandidate, membership: MembershipSnapshot
     ) -> None:
         """Cancel a removal; heal a node the store dropped on the bad list."""
         if candidate.kind == "box":
@@ -453,7 +508,7 @@ class MembershipWatcher:
         node_key = candidate.node_key or membership.node_keys.get(candidate.identifier)
         if dev_id is None or node_key is None:
             return
-        if self._engine.node(dev_id, node_key) is not None:
+        if self._session.node(dev_id, node_key) is not None:
             return
         raw_nodes = membership.raw_nodes.get(dev_id)
         if raw_nodes is None:
@@ -461,9 +516,7 @@ class MembershipWatcher:
         # The REST node list is the same authoritative list /mgr/nodes
         # carries; replaying it restores the shell so the node's frames (and
         # its entities) become live again instead of waiting for a reconnect.
-        await self._engine.handle_event(
-            Update(dev_id=dev_id, path="/mgr/nodes", body={"nodes": list(raw_nodes)})
-        )
+        await self._session.replay_membership_nodes(dev_id, raw_nodes)
 
     async def _remove_candidate(self, candidate: _RemovalCandidate) -> None:
         """Remove one confirmed device and forget it for a future re-add."""
@@ -578,7 +631,7 @@ class MembershipWatcher:
                         )
                 else:
                     try:
-                        if self._reconcile(identity):
+                        if self._reconcile_refreshed(identity):
                             return
                     except Exception:
                         _LOGGER.exception("Membership reconciliation failed")
@@ -596,8 +649,13 @@ class MembershipWatcher:
             self._refresh_task = None
 
     async def _refresh_once(self) -> SmartboxIdentity:
-        """Discover identity and add every missing device/node entity."""
-        identity = await async_discover_identity(self._client, self._reseller)
+        """Refresh the catalog and add every missing device/node entity."""
+        self._refreshing = True
+        try:
+            catalog = await self._session.refresh_catalog()
+        finally:
+            self._refreshing = False
+        identity = SmartboxIdentity.from_catalog(catalog)
         # A box discovered here gets its registry entry before its node
         # entities are added, so their device_info can link to it.
         async_ensure_box_devices(self._hass, self._entry.entry_id, identity.devices)
@@ -634,7 +692,7 @@ class MembershipWatcher:
         without this the reload hint would live forever.
         """
         for node_id, pending in list(self._pending.items()):
-            if self._engine.node(pending.dev_id, pending.node_key) is None:
+            if self._session.node(pending.dev_id, pending.node_key) is None:
                 self._pending.pop(node_id)
 
     def _raise_issue(self) -> None:
@@ -746,12 +804,12 @@ class LatePidWatcher:
         hass: HomeAssistant,
         entry: SmartboxConfigEntry,
         identity: SmartboxIdentity,
-        engine: SmartboxEngine,
+        session: SmartboxSession,
     ) -> None:
-        """Capture the discovery snapshot and the engine to watch."""
+        """Capture the discovery snapshot and the session to watch."""
         self._hass = hass
         self._entry = entry
-        self._engine = engine
+        self._session = session
         self._discovered = {
             (node.dev_id, node_key(node.node_type, node.addr)): node.version.get("pid")
             for node in identity.nodes
@@ -764,12 +822,12 @@ class LatePidWatcher:
 
     def async_start(self) -> None:
         """Subscribe and seed from the world already ingested at setup."""
-        self._engine.subscribe(self._on_change)
+        self._session.subscribe(self._on_change)
         for key, pid in self._discovered.items():
             if pid:
                 continue
             dev_id, node_key_value = key
-            state = self._engine.node(dev_id, node_key_value)
+            state = self._session.node(dev_id, node_key_value)
             if state is not None and state.version:
                 self._consider(dev_id, node_key_value, state.version)
         if self._pending and not self._scheduled:

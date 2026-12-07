@@ -1,5 +1,84 @@
 # Changelog
 
+## 3.3.0-rc.3 (2026-12-07)
+
+### Fixed
+
+- Consumption statistics imports now wait for the recorder's queued startup
+  compile to drain before queuing the integration import. Both paths write
+  hourly rows, and overlapping the same not-yet-compiled hour produced
+  `UNIQUE constraint failed: statistics.metadata_id, statistics.start_ts` on
+  restart.
+- Node `device_info` now assigns the box link fields directly on HA 2026.8+
+  instead of calling the deprecated `DeviceInfo.update()`. The older
+  identifier-based `DeviceInfo` path keeps its dict update.
+- Membership removal evidence observed while a refresh is in flight is queued
+  instead of being left to a sweep that trusts the same possibly stale REST
+  snapshot. An empty discovery payload is incomplete, so it cannot sweep the
+  account; a snapshot-only node with live slots materializes without a reload
+  hint. The membership heal replay is add-only and never deletes a live node.
+- Entity runtime facts use `session.facts`/`NodeFacts.with_state` everywhere;
+  empty `/mgr/nodes` shells no longer hide discovery setup/status from the
+  climate, number, select, sensor or switch gates.
+- Diagnostics now reports discovery completeness and device/node counts, and
+  redacts non-numeric device ids embedded in free-text values such as entity
+  ids.
+
+### Changed
+
+- Entry setup no longer performs a separate `ws_user` capability probe.
+  `SmartboxSession.connect` resumes/grants and discovers, and the supervised
+  transport's first handshake is the runtime capability check, so normal
+  startup opens the same single long-lived socket as the vendor app. The
+  config flow keeps its one-shot check when an account is added.
+- Climate, switch, number, and select writes now go through the library's
+  domain `SessionWrites` boundary (`set_setpoint`, `set_mode`, `set_profile`,
+  `set_lock`, `set_easy`, `set_runback`, `set_storage_intent`,
+  `set_max_stemp_limit`, `set_prog_temps`, `apply_boost_plan`); `mapping.py`
+  keeps only the Home Assistant enum-to-neutral helpers (`hvac_mode_to_neutral`,
+  `preset_mode_command`) and read-side helpers.
+- The remaining device decisions moved to `smartbox.device`: controller power
+  readings, storage charge level, thermostat programme evaluation, runback
+  duration ceiling, preset/profile vocabulary, programme/surface gates,
+  off-state normalization, thermostat load type, charging-slot parsing/day
+  order, programme resolution, energy/duty/sample facts and the numeric
+  device bounds. The integration keeps only the HA enum/entity mapping.
+- Power-limit controls use the library's 60,000 W ceiling; the boost-mode
+  service duration uses the library's 60-minute floor and 1440-minute cap.
+  Calls below 60 minutes are now refused instead of being accepted and
+  silently clamped, so automations passing 1–59 minutes must move to 60 or
+  above. The boost switch and preset share
+  `apply_boost_plan`/`deactivate_boost`.
+- `node-caps` uses the resolved reseller brand and box power-limit capability,
+  skips the PMO status read and filters wrong-family refusals. `listen
+  --jsonl` opens owner-only (0600), refuses symlinks, canonicalizes every
+  frame to one escaped JSON record and reports write failures.
+- Discovery, topology and wire lifecycle now belong to the library's
+  `smartbox.session`. The integration builds one `SmartboxSession` per config
+  entry (`SmartboxSession.connect`), creates entities from `DeviceCatalog`
+  entries, reads runtime facts through `session.facts`, and writes through
+  `session.writes`. `identity.py` is a view over the catalog; discovery facts
+  and gates resolve through `SmartboxNodeInfo.facts_for`/`settings_for`/
+  `storage_for`, while runtime nodes project through `session.facts`. The
+  architecture guard rejects `NodeFacts(` and `facts_for` outside the identity
+  view. The `SmartboxDeviceInfo`/`SmartboxNodeInfo` views now hold their
+  `DeviceEntry`/`NodeEntry` directly; setup, status, version, raw
+  `node_info` and standalone catalogs are no longer copied. The module gate
+  helpers require that view; `facts_for` remains for setup-only factories.
+  The adapter no longer imports or constructs `SmartboxEngine`,
+  `SmartboxClient` or `WsUserTransport`.
+- Catalog diffs from `NodeAdded`/`NodeRemoved`/`DeviceRemoved` drive the
+  membership watcher; `session.refresh_catalog()` and
+  `session.read_membership()` replace the adapter-owned REST discovery copies.
+- Import guards in `tests/test_architecture_guards.py` pin the adapter
+  boundary.
+
+### Dependencies
+
+- Pin the library release `smartbox==3.3.0rc3`; it carries the session/device
+  composition API, the htr_mod setpoint planners and the Elnur E2 (20/25)
+  health gates this tree consumes.
+
 ## 3.3.0-rc.2 (2026-11-28)
 
 ### Compatibility notes
@@ -20,6 +99,7 @@
 
 ### Added
 
+- Elnur E2 (20/25) health diagnostics: live units report `status.pcb_temp`, `status.error_code`, `status.heating` and `setup.offset`; the integration exposes **PCB Temperature**, **Error Code**, **Temperature Offset** (a °C delta) and **Heating** as disabled-by-default diagnostics. The existing **Power Level Limit** sensor reads the live `setup.power_level_limit` values (3/1). Codes `14`/`2A` stay withheld until a live sample confirms the fields there.
 - Elnur storage controller indicators decoded from the vendor app: the E2 `using_extra_nrg` flag as **Extra Energy Active** (`20`/`25`/`2A`), the raw E2 `venting` fan flag as **Fan** (`25`), the Helki storage fan/fanless `ventilation` flag as **Ventilation** (`1C`/`2E` with `ventilation_available`), the Helki storage `heating` resistor flag as **Heating resistor** (`1C`/`2E` with `resistor_available`), and the E2 read-only `setup.power_level_limit` as **Power Level Limit** (`20`/`25`, defaulting to the app's 1 when absent). **True Radiant Active** now also exists on `acm` nodes where the controller advertises the capability. These optional flags are all diagnostic and disabled by default.
 
 ### Fixed

@@ -15,7 +15,7 @@ from custom_components.smartbox.number import (
     ConfigRunbackDuration,
     ConfigRunbackTemperature,
 )
-from tests.stack import NoopFanout, engine_with_node
+from tests.stack import NoopFanout, engine_with_node, session_for
 from tests.test_entity_surface_matrix import _node
 
 FULL = {
@@ -56,7 +56,7 @@ def _entity(cls, node=None, prefs=None):
         version=node.version,
     )
     runtime = SimpleNamespace(
-        engine=engine,
+        session=session_for(engine),
         boost_prefs=prefs,
         services=SimpleNamespace(),
         client=MagicMock(),
@@ -100,3 +100,13 @@ async def test_attribute_numbers_refuse_out_of_range_values() -> None:
     minutes, _prefs = _entity(ConfigRunbackDuration)
     with pytest.raises(ServiceValidationError):
         await minutes.async_set_native_value(5000)
+
+
+async def test_numbers_read_the_stored_boost_and_runback_temperatures() -> None:
+    temp, prefs = _entity(ConfigBoostTemperature)
+    prefs.record = NodeBoostPrefs(boost_temp_c=23.0)
+    assert temp.native_value == 23.0
+
+    runback, prefs = _entity(ConfigRunbackTemperature)
+    prefs.record = NodeBoostPrefs(runback_temp_c=18.0)
+    assert runback.native_value == 18.0

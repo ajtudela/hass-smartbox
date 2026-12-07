@@ -59,9 +59,6 @@
     }
   },
   "exceptions": {
-    "ws_user_unsupported": {
-      "message": "The reseller's API host does not support the websocket transport this integration requires: {error}"
-    },
     "preset_mode_unsupported": {
       "message": "This thermostat does not support preset modes"
     },
@@ -258,6 +255,9 @@
       "ventilation": {
         "name": "Ventilation"
       },
+      "heating": {
+        "name": "Heating"
+      },
       "resistor": {
         "name": "Heating resistor"
       }
@@ -318,6 +318,9 @@
       },
       "actual_duty_cycle": {
         "name": "Actual Duty Cycle"
+      },
+      "temperature_offset": {
+        "name": "Temperature Offset"
       },
       "power_level_limit": {
         "name": "Power Level Limit"

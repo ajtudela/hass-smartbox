@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 from smartbox.core.engine import SmartboxEngine
 from smartbox.core.state import DeviceState, WorldState
+from smartbox.session import DeviceEntry, NodeEntry
 
 from custom_components.smartbox.binary_sensor import (
     _build_device_binary_sensors,
@@ -37,7 +38,7 @@ from custom_components.smartbox.switch import (
     _build_device_switches,
     _build_node_switches,
 )
-from tests.stack import NoopFanout, engine_with_node
+from tests.stack import NoopFanout, engine_with_node, session_for
 
 RESELLER = SimpleNamespace(web_url="https://example/", name="Test")
 PLATFORMS = (
@@ -79,10 +80,12 @@ DIAGNOSTIC_TELEMETRY = {
     "power_pcb_temperature",
     "true_radiant_active",
 }
+STORAGE_TELEMETRY = {"heating", "temperature_offset"}
+NODE_TELEMETRY = DIAGNOSTIC_TELEMETRY | STORAGE_TELEMETRY
 HEALTH_TELEMETRY = DIAGNOSTIC_TELEMETRY - {"true_radiant_active"}
 # Flags omitted from the attribute/state snapshots but still asserted by the
 # surface matrix. They are diagnostics, not part of a family's control surface.
-SNAPSHOT_TELEMETRY = DIAGNOSTIC_TELEMETRY | {
+SNAPSHOT_TELEMETRY = NODE_TELEMETRY | {
     "extra_energy_active",
     "power_level_limit",
     "resistor",
@@ -97,25 +100,37 @@ def _matrix_key(entity, node) -> str:
 
 def _device(box_power_limit_available: bool = True) -> SmartboxDeviceInfo:
     return SmartboxDeviceInfo(
-        dev_id="dev",
-        name="Box",
-        model_id=None,
-        sw_version=None,
-        serial_number=None,
-        home_id="home",
-        reseller=RESELLER,
-        box_power_limit_available=box_power_limit_available,
+        DeviceEntry(
+            dev_id="dev",
+            home_id="home",
+            name="Box",
+            model_id=None,
+            sw_version=None,
+            serial_number=None,
+            reseller=RESELLER,
+            box_power_limit_available=box_power_limit_available,
+        )
     )
 
 
 def _node(node_type, pid, fw, setup, status, box=True) -> SmartboxNodeInfo:
     return SmartboxNodeInfo(
+        entry=NodeEntry(
+            dev_id="dev",
+            node_type=node_type,
+            addr=0,
+            name="Node",
+            status=status,
+            setup=setup,
+            version={"pid": pid, "fw_version": fw},
+        ),
         device=_device(box),
-        node_info={"type": node_type, "addr": 0, "name": "Node"},
-        status=status,
-        setup=setup,
-        version={"pid": pid, "fw_version": fw},
     )
+
+
+def _with_status(node: SmartboxNodeInfo, status: dict) -> SmartboxNodeInfo:
+    """Return a preview view with the node's discovery status replaced."""
+    return replace(node, entry=replace(node.entry, status=status))
 
 
 def _runtime(node: SmartboxNodeInfo | None = None) -> SimpleNamespace:
@@ -133,7 +148,7 @@ def _runtime(node: SmartboxNodeInfo | None = None) -> SimpleNamespace:
             away={"away": False, "enabled": False, "forced": False},
         )
     return SimpleNamespace(
-        engine=engine,
+        session=session_for(engine),
         services=ServiceTargets(),
         client=MagicMock(),
         boost_prefs=_NullPrefs(),
@@ -161,7 +176,7 @@ def _runtime_for_device(device: SmartboxDeviceInfo) -> SimpleNamespace:
         engine, "_world", WorldState(devices={device.dev_id: world_device})
     )
     return SimpleNamespace(
-        engine=engine,
+        session=session_for(engine),
         services=ServiceTargets(),
         client=MagicMock(),
         boost_prefs=_NullPrefs(),
@@ -180,7 +195,7 @@ def _surface(node: SmartboxNodeInfo) -> dict[str, list[str]]:
             key
             for entities, _ in builder(node, entry, runtime, fanout)
             for entity in entities
-            if (key := _matrix_key(entity, node)) not in DIAGNOSTIC_TELEMETRY
+            if (key := _matrix_key(entity, node)) not in NODE_TELEMETRY
         ]
         if keys:
             surface[domain] = sorted(keys)
@@ -3326,9 +3341,9 @@ CASES_BY_ID = {case.id: case.values[1] for case in CASES}
 
 STATE_CASES = [
     pytest.param(
-        replace(
+        _with_status(
             CASES_BY_ID["helki-0132"],
-            status={
+            {
                 "units": "C",
                 "stemp": "21.0",
                 "boost": True,
@@ -3351,9 +3366,9 @@ STATE_CASES = [
         id="helki-boost-active",
     ),
     pytest.param(
-        replace(
+        _with_status(
             CASES_BY_ID["tevolve-011A"],
-            status={
+            {
                 "units": "C",
                 "stemp": "20.0",
                 "runback": True,
@@ -3371,9 +3386,9 @@ STATE_CASES = [
         id="triac-runback-flag",
     ),
     pytest.param(
-        replace(
+        _with_status(
             CASES_BY_ID["tevolve-0134-full-temp-and-runback"],
-            status={
+            {
                 "units": "C",
                 "stemp": "20.0",
                 "boost": True,
@@ -3395,9 +3410,9 @@ STATE_CASES = [
         id="full-runback-active",
     ),
     pytest.param(
-        replace(
+        _with_status(
             CASES_BY_ID["storage-0814"],
-            status={
+            {
                 "units": "C",
                 "stemp": "20.0",
                 "charging": True,
@@ -3552,7 +3567,7 @@ def _diagnostic_keys(node: SmartboxNodeInfo) -> set[str]:
         for builder in (_build_node_sensors, _build_node_binary_sensors)
         for group, _ in builder(node, entry, runtime, fanout)
         for entity in group
-        if _matrix_key(entity, node) in DIAGNOSTIC_TELEMETRY
+        if _matrix_key(entity, node) in NODE_TELEMETRY
     }
 
 
@@ -3708,3 +3723,50 @@ def test_e2_storage_indicators_and_power_level_limit():
     assert (
         radiant_entities["true_radiant_active"].entity_registry_enabled_default is False
     )
+
+
+def test_elnur_e2_storage_diagnostics() -> None:
+    """Live Elnur 20/25 status/setup health fields become diagnostics."""
+    node = _node(
+        "acm",
+        "0B200000",
+        "1.4",
+        {"units": "C", "offset": "0.8", "power_level_limit": 3},
+        {
+            "units": "C",
+            "heating": True,
+            "pcb_temp": 50,
+            "error_code": 1024,
+            "charge_level": 3,
+        },
+    )
+    runtime = _runtime(node)
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    entry.options = {}
+    fanout = NoopFanout()
+    entities = {
+        _matrix_key(entity, node): entity
+        for builder in (_build_node_sensors, _build_node_binary_sensors)
+        for group, _ in builder(node, entry, runtime, fanout)
+        for entity in group
+    }
+    assert entities["temperature_offset"].native_value == 0.8
+    assert entities["heating"].is_on is True
+    assert entities["pcb_temperature"].native_value == 50
+    assert entities["error_code"].native_value == "1024"
+    assert entities["power_level_limit"].native_value == 3
+    for key in ("temperature_offset", "heating", "pcb_temperature", "error_code"):
+        assert entities[key].entity_registry_enabled_default is False
+    assert _diagnostic_keys(node) == {
+        "temperature_offset",
+        "heating",
+        "pcb_temperature",
+        "error_code",
+    }
+
+    # The other storage controllers stay withheld until a live sample exists.
+    for pid in ("08140000", "081C0000", "082A0000"):
+        assert not _diagnostic_keys(_node("acm", pid, "1.9", {}, {"units": "C"})) & (
+            STORAGE_TELEMETRY | {"pcb_temperature", "error_code"}
+        )

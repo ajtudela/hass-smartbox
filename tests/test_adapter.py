@@ -1,8 +1,8 @@
-"""Tests for the part-2 adapter: fan-out routing + typed accessors.
+"""Tests for the part-2 adapter: fan-out routing and entity base availability.
 
-The fan-out and accessors are HA-free (plain pytest); the entity base's
-availability rendering is tested without a hass fixture (the base reads
-the engine store directly and Entity construction needs no harness).
+The fan-out and entity base are HA-free (plain pytest); availability rendering
+is tested without a hass fixture (the base reads the session store directly and
+Entity construction needs no harness).
 """
 
 from __future__ import annotations
@@ -23,29 +23,12 @@ from smartbox.core.state import (
     node_key,
 )
 from smartbox.protocol.events import Snapshot, Update
-from smartbox.protocol.values import celsius_to_node_units
+from smartbox.session import CatalogChanged, CatalogDiff
 
-from custom_components.smartbox.adapter import (
-    EngineChangeFanOut,
-    SmartboxAdapterEntity,
-    extra_options_temps_in_celsius,
-    extra_temp_from_node_units,
-    node_boost_params,
-    node_extra_options,
-    node_max_stemp_limit,
-    node_power_limit,
-    node_runback_limits,
-    node_runback_params,
-    node_setup_bool,
-    node_setup_float,
-    node_units,
-)
-from custom_components.smartbox.const import (
-    CONF_DISPLAY_ENTITY_PICTURES,
-    DEFAULT_BOOST_TEMP,
-    DEFAULT_BOOST_TIME,
-)
+from custom_components.smartbox.adapter import EngineChangeFanOut, SmartboxAdapterEntity
+from custom_components.smartbox.const import CONF_DISPLAY_ENTITY_PICTURES
 from custom_components.smartbox.services import ServiceTargets
+from tests.stack import session_for
 
 DEV = "dev1"
 KEY = node_key("htr", 1)
@@ -64,7 +47,7 @@ async def _run(engine: SmartboxEngine, change: Change) -> None:
 @pytest.mark.asyncio
 async def test_fanout_routes_matching_node_change() -> None:
     engine = SmartboxEngine()
-    fanout = EngineChangeFanOut(engine)
+    fanout = EngineChangeFanOut(session_for(engine))
     hits: list[Any] = []
     misses: list[Any] = []
     fanout.register_node(DEV, KEY, hits.append)
@@ -85,7 +68,7 @@ async def test_fanout_registration_change_during_dispatch_does_not_skip() -> Non
     loop and silently skip the next registration.
     """
     engine = SmartboxEngine()
-    fanout = EngineChangeFanOut(engine)
+    fanout = EngineChangeFanOut(session_for(engine))
     calls: list[str] = []
     unregister_second: list[Any] = []
     dropped: list[bool] = []
@@ -117,7 +100,7 @@ async def test_fanout_registration_change_during_dispatch_does_not_skip() -> Non
 @pytest.mark.asyncio
 async def test_fanout_device_registration_skips_node_changes() -> None:
     engine = SmartboxEngine()
-    fanout = EngineChangeFanOut(engine)
+    fanout = EngineChangeFanOut(session_for(engine))
     hits: list[Any] = []
     fanout.register_device(DEV, hits.append)
 
@@ -138,7 +121,7 @@ async def test_fanout_node_registrations_receive_device_changes() -> None:
     left those entities stale until an unrelated node frame arrived.
     """
     engine = SmartboxEngine()
-    fanout = EngineChangeFanOut(engine)
+    fanout = EngineChangeFanOut(session_for(engine))
     same_device: list[Any] = []
     other_device: list[Any] = []
     device_reg: list[Any] = []
@@ -164,7 +147,7 @@ async def test_fanout_node_registrations_receive_device_changes() -> None:
 @pytest.mark.asyncio
 async def test_fanout_unregister_stops_delivery() -> None:
     engine = SmartboxEngine()
-    fanout = EngineChangeFanOut(engine)
+    fanout = EngineChangeFanOut(session_for(engine))
     hits: list[Any] = []
     unregister = fanout.register_node(DEV, KEY, hits.append)
     unregister()
@@ -178,7 +161,7 @@ async def test_fanout_unregister_stops_delivery() -> None:
 async def test_fanout_ignores_membership_changes() -> None:
     """Additions and removals are the watcher's, never entity state."""
     engine = SmartboxEngine()
-    fanout = EngineChangeFanOut(engine)
+    fanout = EngineChangeFanOut(session_for(engine))
     node_hits: list[Any] = []
     device_hits: list[Any] = []
     fanout.register_node(DEV, KEY, node_hits.append)
@@ -192,190 +175,19 @@ async def test_fanout_ignores_membership_changes() -> None:
     assert device_hits == []
 
 
-# --- typed accessors (fixture ground truth: htr_status_boost_off.json) ---
-
-
-def _node_state(
-    *,
-    setup: dict[str, Any] | None = None,
-    status: dict[str, Any] | None = None,
-) -> NodeState:
-    return NodeState(status=status or {}, setup=setup or {}, prog={})
-
-
-def test_node_units() -> None:
-    assert node_units(None) is None
-    assert node_units(NodeState(status={"units": "C"})) == "C"
-    assert node_units(NodeState(status={"units": "F"})) == "F"
-    assert node_units(NodeState(status={"units": 5})) is None  # not a string
-    assert node_units(NodeState(status={})) is None
-
-
-def test_node_setup_bool() -> None:
-    state = _node_state(setup={"window_mode_enabled": True})
-    assert node_setup_bool(state, "window_mode_enabled") is True
-    assert node_setup_bool(state, "true_radiant_enabled") is None
-    assert node_setup_bool(None, "window_mode_enabled") is None
-
-
-def test_node_setup_float_stringified() -> None:
-    state = _node_state(setup={"away_offset": "2.0", "max_stemp_limit": None})
-    assert node_setup_float(state, "away_offset") == 2.0
-    # None wire value tolerated (old float(None) tolerance).
-    assert node_setup_float(state, "max_stemp_limit") is None
-    assert node_setup_float(state, "missing") is None
-    assert node_setup_float(None, "away_offset") is None
-
-
-def test_node_max_stemp_limit_zero_sentinel() -> None:
-    # "0.0" is the disabled sentinel -> None (api-contract live fixtures).
-    assert node_max_stemp_limit(_node_state(setup={"max_stemp_limit": "0.0"})) is None
-    assert node_max_stemp_limit(_node_state(setup={"max_stemp_limit": 0.0})) is None
-    assert node_max_stemp_limit(_node_state(setup={"max_stemp_limit": "12.5"})) == 12.5
-    assert node_max_stemp_limit(_node_state(setup={})) is None
-    assert node_max_stemp_limit(None) is None
-
-
-# --- boost / runback / node power-limit decoding ---
-
-
-def test_node_power_limit_reads_numbers_and_strings() -> None:
-    assert node_power_limit(_node_state(setup={"power_limit": 2000})) == 2000
-    assert node_power_limit(_node_state(setup={"power_limit": "4000"})) == 4000
-    assert node_power_limit(_node_state(setup={"power_limit": "0"})) == 0
-    # Malformed server data reads as unknown: entity properties never raise.
-    assert node_power_limit(_node_state(setup={"power_limit": "junk"})) is None
-    assert node_power_limit(_node_state(setup={"power_limit": None})) is None
-    assert node_power_limit(None) is None
-
-
-def test_node_extra_options_reads_only_objects() -> None:
-    options = {"version": 2, "boost_temp": 21.0}
-    assert node_extra_options(_node_state(setup={"extra_options": options})) == options
-    assert node_extra_options(_node_state(setup={"extra_options": "junk"})) == {}
-    assert node_extra_options(_node_state(setup={})) == {}
-    assert node_extra_options(None) == {}
-
-
-@pytest.mark.parametrize(
-    ("version", "expected"),
-    [
-        (2, True),
-        (2.0, True),
-        ("2", True),
-        ("2.5", True),
-        (1, False),
-        ("1.9", False),
-        (True, False),
-        (None, False),
-        ("junk", False),
-        # Non-finite versions are malformed, not a Celsius marker.
-        (float("inf"), False),
-        (float("nan"), False),
-    ],
-)
-def test_extra_options_temps_in_celsius_reads_the_version(version, expected) -> None:
-    state = _node_state(setup={"extra_options": {"version": version}})
-    assert extra_options_temps_in_celsius(state) is expected
-    assert extra_options_temps_in_celsius(None) is False
-
-
-def test_node_boost_params_fall_back_to_the_shared_defaults() -> None:
-    assert node_boost_params(_node_state()) == (
-        DEFAULT_BOOST_TEMP,
-        float(DEFAULT_BOOST_TIME),
-    )
-    fahrenheit = _node_state(status={"units": "F"})
-    assert node_boost_params(fahrenheit) == (
-        celsius_to_node_units(DEFAULT_BOOST_TEMP, "F"),
-        float(DEFAULT_BOOST_TIME),
-    )
-
-
-def test_node_boost_params_tolerate_malformed_wire_values() -> None:
-    state = _node_state(
-        setup={"extra_options": {"boost_temp": "junk", "boost_time": "junk"}}
-    )
-    assert node_boost_params(state) == (None, None)
-
-
-def test_extra_temp_from_node_units_encodes_version_two_as_celsius() -> None:
-    """The write side mirrors node_boost_params for version >= 2."""
-    celsius = _node_state(status={"units": "C"})
-    fahrenheit_v2 = _node_state(
-        status={"units": "F"}, setup={"extra_options": {"version": 2}}
-    )
-    fahrenheit_legacy = _node_state(
-        status={"units": "F"}, setup={"extra_options": {"version": 1}}
-    )
-    assert extra_temp_from_node_units(celsius, 21.0) == 21.0
-    assert extra_temp_from_node_units(fahrenheit_v2, 70.0) == 21.0
-    assert extra_temp_from_node_units(fahrenheit_legacy, 70.0) == 70.0
-    assert extra_temp_from_node_units(None, 21.0) == 21.0
-
-
-def test_node_boost_temp_converts_celsius_extra_options_to_node_units() -> None:
-    state = _node_state(
-        status={"units": "F"},
-        setup={"extra_options": {"version": 2, "boost_temp": 21.0, "boost_time": 90}},
-    )
-    assert node_boost_params(state) == (celsius_to_node_units(21.0, "F"), 90.0)
-
-
-def test_node_runback_params_fall_back_to_status_and_defaults() -> None:
-    assert node_runback_params(_node_state(status={"stemp": "19.0"})) == (
-        19.0,
-        float(DEFAULT_BOOST_TIME),
-    )
-    assert node_runback_params(None) == (None, float(DEFAULT_BOOST_TIME))
-
-
-def test_node_runback_params_read_extra_options_and_tolerate_malformed() -> None:
-    configured = _node_state(
-        setup={"extra_options": {"default_runback_temp": "21.5", "boost_time": 45}}
-    )
-    assert node_runback_params(configured) == (21.5, 45.0)
-    malformed = _node_state(
-        status={"stemp": "junk"},
-        setup={"extra_options": {"boost_time": "junk"}},
-    )
-    assert node_runback_params(malformed) == (None, None)
-
-
-def test_node_runback_limits_prefer_extra_options_then_setup() -> None:
-    configured = _node_state(
-        status={"ice_temp": "7.0"},
-        setup={
-            "extra_options": {"setback_temp": "12.0", "max_runback_temp": "25.0"},
-            "max_runback_temp": "30.0",
-        },
-    )
-    assert node_runback_limits(configured) == (12.0, 25.0)
-    fallback = _node_state(
-        status={"ice_temp": "7.0"}, setup={"max_runback_temp": "30.0"}
-    )
-    assert node_runback_limits(fallback) == (7.0, 30.0)
-
-
-def test_node_runback_limits_tolerate_malformed_wire_values() -> None:
-    malformed = _node_state(
-        status={"ice_temp": "junk"}, setup={"max_runback_temp": "junk"}
-    )
-    assert node_runback_limits(malformed) == (None, None)
-    assert node_runback_limits(None) == (None, None)
-
-
 # --- entity base availability rendering (no hass fixture needed) ---
 
 
 def _entity(engine: SmartboxEngine) -> SmartboxAdapterEntity:
-    runtime = SimpleNamespace(engine=engine, services=ServiceTargets())
-    return SmartboxAdapterEntity(runtime, EngineChangeFanOut(engine), DEV, KEY)
+    session = session_for(engine)
+    runtime = SimpleNamespace(session=session, services=ServiceTargets())
+    return SmartboxAdapterEntity(runtime, EngineChangeFanOut(session), DEV, KEY)
 
 
 def _device_entity(engine: SmartboxEngine) -> SmartboxAdapterEntity:
-    runtime = SimpleNamespace(engine=engine, services=ServiceTargets())
-    return SmartboxAdapterEntity(runtime, EngineChangeFanOut(engine), DEV)
+    session = session_for(engine)
+    runtime = SimpleNamespace(session=session, services=ServiceTargets())
+    return SmartboxAdapterEntity(runtime, EngineChangeFanOut(session), DEV)
 
 
 def test_device_level_entity_reads_no_node_state() -> None:
@@ -445,3 +257,27 @@ def _snapshot_with_node() -> list[dict[str, Any]]:
             ],
         },
     ]
+
+
+async def test_fanout_close_is_idempotent_stops_delivery_and_tolerates_unregister() -> (
+    None
+):
+    """Teardown unsubscribes, stops further delivery, and absorbs late unregisters."""
+    engine = SmartboxEngine()
+    session = session_for(engine)
+    fanout = EngineChangeFanOut(session)
+    hits: list[Any] = []
+    unregister = fanout.register_node(DEV, KEY, hits.append)
+
+    await fanout._on_change(CatalogChanged(CatalogDiff()))
+    assert hits == []
+
+    fanout.close()
+    fanout.close()
+    unregister()  # entity teardown after fanout.close()
+
+    late = fanout.register_device(DEV, hits.append)
+    late()
+    await _run(engine, NodeChange(DEV, KEY, "status", NodeState()))
+    await fanout._on_change(NodeChange(DEV, KEY, "status", NodeState()))
+    assert hits == []

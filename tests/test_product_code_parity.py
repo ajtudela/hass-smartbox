@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-from types import SimpleNamespace
 
 import pytest
 from smartbox.device.codes import PRODUCT_CODE_LABELS
@@ -41,6 +40,7 @@ from custom_components.smartbox.identity import (
     duty_limit_options,
     max_temp_limit_available,
 )
+from tests.stack import make_device, make_node
 
 BASE = ("frost", "eco", "comfort")
 WITH_OFF = ("frost", "eco", "comfort", "off")
@@ -603,12 +603,16 @@ def _setup() -> dict[str, object]:
     }
 
 
+_DEVICE = make_device(dev_id="dev", name="Box")
+
+
 def _node(row: Expectation, pid: str):
-    return SimpleNamespace(
+    return make_node(
+        _DEVICE,
         node_type=row.node_type,
         pid=pid,
+        fw_version="1.9",
         setup=_setup(),
-        version={"fw_version": "1.9"},
     )
 
 
