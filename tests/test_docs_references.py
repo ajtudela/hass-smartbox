@@ -26,6 +26,8 @@ import importlib
 from pathlib import Path
 import re
 
+import smartbox.session
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCANNED_DIRS = ("custom_components", "tests", "tools", "docs")
 SCANNED_ROOT_FILES = (
@@ -418,8 +420,8 @@ def test_evidence_ids_are_unique_and_references_resolve() -> None:
 
 
 _ADAPTER_METHOD_ENDPOINTS = {
+    "api_version": "E2",
     "health_check": "E1",
-    "get_api_version": "E2",
     "get_token": "E3",
     "get_devices": "E4",
     "get_grouped_devices": "E5",
@@ -427,17 +429,17 @@ _ADAPTER_METHOD_ENDPOINTS = {
     "get_connected": "E8",
     "get_away_status": "E9",
     "set_away": "E10",
-    "get_rtc_time": "E13",
+    "rtc_time": "E13",
     "get_power_limit": "E17",
     "set_power_limit": "E18",
-    "get_node_samples": "E19",
+    "node_samples": "E19",
     "get_node_status": "E20",
     "get_node_setup": "E22",
     "get_node_version": "E24",
     "set_lock": "E26",
     "set_boost": "E27",
     "set_prog": "E30",
-    "get_node_power": "E33",
+    "node_power": "E33",
     "get_dev_data": "E46",
     "set_node_power_limit": "E47",
     "get_sessions": "X2",
@@ -455,10 +457,14 @@ def _catalog_consumers() -> dict[str, str]:
 
 
 def test_catalogue_marks_adapter_called_endpoints() -> None:
-    """A method the adapter calls must be labelled library+HA."""
+    """A method the adapter or its session calls must be labelled library+HA."""
+    session_dir = Path(smartbox.session.__file__).parent
     sources = "\n".join(
         path.read_text(encoding="utf-8", errors="ignore")
-        for path in (REPO_ROOT / "custom_components" / "smartbox").glob("*.py")
+        for path in (
+            *sorted((REPO_ROOT / "custom_components" / "smartbox").glob("*.py")),
+            *sorted(session_dir.glob("*.py")),
+        )
     )
     consumers = _catalog_consumers()
     for method, endpoint_id in _ADAPTER_METHOD_ENDPOINTS.items():

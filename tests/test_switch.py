@@ -32,9 +32,10 @@ import pytest
 from pytest_homeassistant_custom_component.common import mock_restore_cache
 from smartbox.core.state import NodeState
 from smartbox.protocol import NodeRef
+from smartbox.session import SessionWrites
 
 from custom_components.smartbox.const import DOMAIN
-from custom_components.smartbox.identity import boost_available
+from custom_components.smartbox.identity import SmartboxNodeInfo, boost_available
 from custom_components.smartbox.switch import (
     AntiGrippageSwitch,
     BoostSwitch,
@@ -63,11 +64,35 @@ from tests.mocks import (
 from tests.stack import (
     confirm_setup_write,
     confirm_write,
+    deliver_update,
+    make_device,
+    make_node,
     push_setup_update,
     ref,
     seed_stack,
 )
 from tests.test_utils import assert_log_message
+
+_SWITCH_DEVICE = make_device(dev_id="dev1", name="Box")
+
+
+def _switch_node(
+    *,
+    pid: str,
+    setup: dict | None = None,
+    status: dict | None = None,
+) -> SmartboxNodeInfo:
+    return make_node(
+        _SWITCH_DEVICE,
+        node_type="htr",
+        addr=0,
+        name="Heater",
+        pid=pid,
+        fw_version="1.9",
+        setup=setup,
+        status=status,
+    )
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,16 +105,11 @@ async def _switch_entity(hass, entity_id):
 def test_switch_limits_fall_back_to_the_discovery_pid():
     """A partial live version still uses the discovery PID for limits."""
     entity = object.__new__(MaxTemperatureLimitSwitch)
-    entity._node = SimpleNamespace(
-        node_type="htr",
-        pid="04020000",
-        version={"fw_version": "1.9"},
-        setup={},
-    )
+    entity._node = _switch_node(pid="04020000")
     entity._node_state = lambda: NodeState(
         version={"fw_version": "1.9"}, setup={}, status={}
     )
-    limits = entity._controller_limits()
+    limits = entity._controller_profile().limits
     assert (limits.min_c, limits.max_c) == (0.0, 30.0)
 
 
@@ -131,15 +151,15 @@ async def test_away_status(hass, mock_smartbox, config_entry):
     mock_device_1 = (await mock_smartbox.session.get_devices())[0]
 
     entity_id = get_away_status_switch_entity_id(mock_device_1)
-    await runtime.transport.deliver_update(
-        mock_device_1["dev_id"], "/mgr/away_status", {"away": False}
+    await deliver_update(
+        runtime, mock_device_1["dev_id"], "/mgr/away_status", {"away": False}
     )
     await hass.async_block_till_done()
     state = hass.states.get(entity_id)
     assert state.state == "off"
 
-    await runtime.transport.deliver_update(
-        mock_device_1["dev_id"], "/mgr/away_status", {"away": True}
+    await deliver_update(
+        runtime, mock_device_1["dev_id"], "/mgr/away_status", {"away": True}
     )
     await hass.async_block_till_done()
     state = hass.states.get(entity_id)
@@ -199,7 +219,7 @@ async def test_no_power_limit_switch(hass, mock_smartbox, config_entry, caplog):
 
     mock_device_dict = (await mock_smartbox.session.get_devices())[0]
     dev_id = mock_device_dict["dev_id"]
-    assert runtime.engine.device(dev_id).power_limit == 1500
+    assert runtime.session.device(dev_id).power_limit == 1500
 
     entity_id = get_no_power_limit_switch_entity_id(mock_device_dict)
     state = hass.states.get(entity_id)
@@ -217,7 +237,7 @@ async def test_no_power_limit_switch(hass, mock_smartbox, config_entry, caplog):
     await hass.async_block_till_done()
     state = hass.states.get(entity_id)
     assert state.state == "on"
-    assert runtime.engine.device(dev_id).power_limit == 0
+    assert runtime.session.device(dev_id).power_limit == 0
 
     # Turn off: restores the last known non-zero limit (1500, seen at seed).
     await hass.services.async_call(
@@ -229,7 +249,7 @@ async def test_no_power_limit_switch(hass, mock_smartbox, config_entry, caplog):
     await hass.async_block_till_done()
     state = hass.states.get(entity_id)
     assert state.state == "off"
-    assert runtime.engine.device(dev_id).power_limit == 1500
+    assert runtime.session.device(dev_id).power_limit == 1500
 
     # After a restart with no limit active there is no history: the box
     # reports 0 and nothing else is known. Reach that state through the real
@@ -259,7 +279,7 @@ async def test_no_power_limit_switch(hass, mock_smartbox, config_entry, caplog):
     # The instruction is in the raised message, not only in the log: a warning
     # would be invisible to whoever flipped the toggle.
     assert err.value.translation_key == "box_power_limit_not_known"
-    assert runtime.engine.device(dev_id).power_limit == 0
+    assert runtime.session.device(dev_id).power_limit == 0
     # The switch honestly reports the unchanged wire state.
     state = hass.states.get(entity_id)
     assert state.state == "on"
@@ -531,7 +551,8 @@ async def test_basic_boost_switch(hass, mock_smartbox, config_entry, caplog):
             )
 
             # Turn on boost via socket
-            await runtime.transport.deliver_update(
+            await deliver_update(
+                runtime,
                 mock_device["dev_id"],
                 f"/{mock_node['type']}/{mock_node['addr']}/status",
                 {"boost": True},
@@ -541,7 +562,8 @@ async def test_basic_boost_switch(hass, mock_smartbox, config_entry, caplog):
             assert state.state == "on"
 
             # Turn off boost via socket
-            await runtime.transport.deliver_update(
+            await deliver_update(
+                runtime,
                 mock_device["dev_id"],
                 f"/{mock_node['type']}/{mock_node['addr']}/status",
                 {"boost": False},
@@ -611,8 +633,21 @@ async def test_lock_switch(hass, mock_smartbox, config_entry):
     status = await fake.get_node_status(mock_device["dev_id"], ref(node))
     assert status["locked"] is True
 
+    # Turn it off through the same single-key op.
+    await hass.services.async_call(
+        SWITCH_DOMAIN,
+        SERVICE_TURN_OFF,
+        {ATTR_ENTITY_ID: entity_id},
+        blocking=True,
+    )
+    await confirm_write(hass, runtime, fake, mock_device["dev_id"], node)
+    assert hass.states.get(entity_id).state == "off"
+    status = await fake.get_node_status(mock_device["dev_id"], ref(node))
+    assert status["locked"] is False
+
     # A websocket frame turning the lock off wins over the local state.
-    await runtime.transport.deliver_update(
+    await deliver_update(
+        runtime,
         mock_device["dev_id"],
         f"/{node['type']}/{node['addr']}/status",
         {"locked": False},
@@ -653,13 +688,13 @@ async def test_legacy_pid_setup_write_keeps_the_omitted_extra_options(
     ]
     assert posted
     assert "extra_options" not in posted[-1]
-    stored = runtime.engine.node(device["dev_id"], f"{node['type']}/{node['addr']}")
+    stored = runtime.session.node(device["dev_id"], f"{node['type']}/{node['addr']}")
     assert stored is not None
     assert stored.setup["extra_options"] == {"user_duty_limit": 25}
     assert stored.setup["window_mode_enabled"] is True
 
     await confirm_setup_write(hass, runtime, fake, device["dev_id"], node)
-    confirmed = runtime.engine.node(device["dev_id"], f"{node['type']}/{node['addr']}")
+    confirmed = runtime.session.node(device["dev_id"], f"{node['type']}/{node['addr']}")
     assert confirmed is not None
     assert confirmed.setup["extra_options"] == {"user_duty_limit": 25}
 
@@ -934,27 +969,29 @@ async def test_no_node_power_limit_without_a_remembered_value_fails_loudly(
 
 
 def _node_switch(switch_cls, state, *, pid="01360000"):
-    """Build a node switch with a stub runtime and the given node state."""
+    """Build a node switch with a real SessionWrites over a recording engine."""
     switch = object.__new__(switch_cls)
-    switch._node = SimpleNamespace(
-        name="Heater",
-        node_type="htr",
-        node_id="dev1_htr_0",
-        pid=pid,
-        setup=state.setup,
-        status=state.status,
-        version={"pid": pid},
+    switch._node = _switch_node(
+        pid=pid, setup=dict(state.setup), status=dict(state.status)
     )
     switch._node_state = lambda: state
     switch._dev_id = "dev1"
     switch._ref = NodeRef("htr", "0")
+    stub_engine = SimpleNamespace(
+        node=lambda _dev_id, _key: state,
+        set_boost=AsyncMock(),
+        set_boost_mode=AsyncMock(),
+        set_easy=AsyncMock(),
+        set_runback=AsyncMock(),
+        set_setup_value=AsyncMock(),
+        set_max_stemp_limit=AsyncMock(),
+    )
+    facts_for = lambda _dev_id, _key: switch._node.facts  # noqa: E731
     switch._runtime = SimpleNamespace(
-        engine=SimpleNamespace(
-            set_boost=AsyncMock(),
-            set_boost_mode=AsyncMock(),
-            set_easy=AsyncMock(),
-            set_runback=AsyncMock(),
-            set_setup_value=AsyncMock(),
+        session=SimpleNamespace(
+            _engine=stub_engine,
+            facts=facts_for,
+            writes=SessionWrites(stub_engine, facts_for=facts_for),
         ),
     )
     return switch
@@ -984,8 +1021,9 @@ async def test_boost_switch_uses_boost_mode_for_a_full_controller():
     state = NodeState(status={"boost_modes_available": ["temp_and_time"]}, setup=setup)
     switch = _node_switch(BoostSwitch, state)
     await switch.async_turn_on()
-    switch._runtime.engine.set_boost.assert_not_awaited()
-    switch._runtime.engine.set_boost_mode.assert_awaited_once_with(
+    engine = switch._runtime.session._engine
+    engine.set_boost.assert_not_awaited()
+    engine.set_boost_mode.assert_awaited_once_with(
         "dev1",
         NodeRef("htr", "0"),
         active=True,
@@ -999,37 +1037,48 @@ async def test_easy_switch_clears_runback_first():
     """EASY and RUNBACK are mutually exclusive in the app."""
     switch = _node_switch(EasyModeSwitch, NodeState(status={"runback": True}))
     await switch.async_turn_on()
-    switch._runtime.engine.set_runback.assert_awaited_once_with(
+    engine = switch._runtime.session._engine
+    engine.set_runback.assert_awaited_once_with(
         "dev1", NodeRef("htr", "0"), enabled=False
     )
-    switch._runtime.engine.set_easy.assert_awaited_once_with(
-        "dev1", NodeRef("htr", "0"), enabled=True
-    )
+    engine.set_easy.assert_awaited_once_with("dev1", NodeRef("htr", "0"), enabled=True)
     await switch.async_turn_off()
-    switch._runtime.engine.set_easy.assert_awaited_with(
-        "dev1", NodeRef("htr", "0"), enabled=False
-    )
+    engine.set_easy.assert_awaited_with("dev1", NodeRef("htr", "0"), enabled=False)
 
 
 async def test_runback_switch_clears_easy_first():
     """Enabling RUNBACK clears EASY before it writes."""
     switch = _node_switch(RunbackModeSwitch, NodeState(status={"easy": True}))
     await switch.async_turn_on()
-    switch._runtime.engine.set_easy.assert_awaited_once_with(
-        "dev1", NodeRef("htr", "0"), enabled=False
-    )
-    switch._runtime.engine.set_runback.assert_awaited_once_with(
+    engine = switch._runtime.session._engine
+    engine.set_easy.assert_awaited_once_with("dev1", NodeRef("htr", "0"), enabled=False)
+    engine.set_runback.assert_awaited_once_with(
         "dev1", NodeRef("htr", "0"), enabled=True
     )
     await switch.async_turn_off()
-    switch._runtime.engine.set_runback.assert_awaited_with(
-        "dev1", NodeRef("htr", "0"), enabled=False
-    )
+    engine.set_runback.assert_awaited_with("dev1", NodeRef("htr", "0"), enabled=False)
 
 
 async def test_anti_grippage_switch_turn_on_writes_the_setup_string():
     switch = _node_switch(AntiGrippageSwitch, NodeState(setup={"anti_grippage": "off"}))
     await switch.async_turn_on()
-    switch._runtime.engine.set_setup_value.assert_awaited_once_with(
+    switch._runtime.session._engine.set_setup_value.assert_awaited_once_with(
         "dev1", NodeRef("htr", "0"), "anti_grippage", "on"
     )
+
+
+async def test_max_temp_limit_switch_converts_fahrenheit_before_clamping_bounds():
+    """Re-enabling a Fahrenheit max_stemp_limit passes Celsius bounds_c."""
+    switch = _node_switch(
+        MaxTemperatureLimitSwitch,
+        NodeState(
+            status={"units": "F"}, setup={"units": "F", "max_stemp_limit": "0.0"}
+        ),
+        pid="01320000",
+    )
+    switch._last_max_stemp_limit = "72.0"
+    await switch.async_turn_on()
+    set_max = switch._runtime.session._engine.set_max_stemp_limit
+    set_max.assert_awaited_once()
+    kwargs = set_max.await_args.kwargs
+    assert kwargs["bounds_c"]["comf_temp"][1] == pytest.approx(22.0)

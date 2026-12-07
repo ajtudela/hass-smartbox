@@ -10,7 +10,7 @@ from smartbox.device.storage import (
     ui_mode_options,
 )
 
-from custom_components.smartbox.storage import available_modes, current_mode, write_for
+from custom_components.smartbox.storage import available_modes, current_mode
 
 ELNUR_CLASSIC = {
     "factory_options": {"ui_mode": 2},
@@ -37,15 +37,6 @@ def test_elnur_classic_accumulator_uses_target_charge_for_on_off() -> None:
         current_mode("acm", "0814", ELNUR_CLASSIC, {"target_charge_per": 100})
         is HVACMode.HEAT
     )
-    heat = write_for("acm", "0814", ELNUR_CLASSIC, HVACMode.HEAT)
-    off = write_for("acm", "0814", ELNUR_CLASSIC, HVACMode.OFF)
-    assert heat is not None
-    assert heat.kind == "charge"
-    assert heat.target_charge == 100
-    assert off is not None
-    assert off.kind == "charge"
-    assert off.target_charge == 0
-    assert write_for("acm", "0814", ELNUR_CLASSIC, HVACMode.AUTO) is None
 
 
 def test_elnur_ecombi_keeps_auto_and_manual() -> None:
@@ -56,10 +47,6 @@ def test_elnur_ecombi_keeps_auto_and_manual() -> None:
         HVACMode.HEAT,
         HVACMode.OFF,
     ]
-    auto = write_for("acm", "0814", ELNUR_ECOMBI, HVACMode.AUTO)
-    assert auto is not None
-    assert auto.kind == "status"
-    assert auto.mode == "auto"
 
 
 def test_helki_operational_mode_filters_auto_or_manual() -> None:
@@ -135,10 +122,6 @@ def test_water_storage_filters_modes_by_extra_energy_config() -> None:
         HVACMode.HEAT,
         HVACMode.OFF,
     ]
-    assert write_for("acm", "082A", enabled_combined, HVACMode.HEAT) is None
-    auto = write_for("acm", "082A", enabled_combined, HVACMode.AUTO)
-    assert auto is not None
-    assert auto.mode == "auto"
 
 
 def test_storage_boost_is_the_helki_1c_2e_path() -> None:
@@ -173,6 +156,6 @@ def test_storage_ui_mode_setting_only_in_a_classic_mode() -> None:
     assert ui_mode_available("082A0000", {"factory_options": {"ui_mode": 1}}) is False
 
 
-def test_unsupported_hvac_mode_returns_none() -> None:
-    """A direct caller's unknown mode keeps the translated user-error path."""
-    assert write_for("acm", "081C", HELKI_MANUAL, HVACMode.COOL) is None
+def test_unsupported_hvac_mode_is_not_available() -> None:
+    """An unsupported mode is excluded from available_modes."""
+    assert HVACMode.COOL not in available_modes("acm", "081C", HELKI_MANUAL)

@@ -1,6 +1,6 @@
 """Support for Smartbox number entities.
 
-Entities read state through the adapter's accessors over ``runtime.engine``
+Entities read state through the adapter's accessors over ``runtime.session``
 and write through its named ops; updates arrive via the shared
 ``EngineChangeFanOut``, with one registration per node - or per device for the
 box-level number. The REST discovery identities are kept only for registry
@@ -9,7 +9,6 @@ identity, device-info fields and the entity creation gates.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import logging
 import math
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -22,44 +21,29 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.util.unit_conversion import TemperatureConverter
-from smartbox.device.codes import accepts_extra_options
-from smartbox.device.modes import boost_params_editable
-from smartbox.device.profile import (
-    ControllerLimits,
-    boost_temperature_bounds,
-    controller_limits,
-    max_limit_bounds,
-    profile_bounds,
+from smartbox.device import (
+    AWAY_OFFSET_BOUNDS_C,
+    AWAY_OFFSET_BOUNDS_F,
+    BOOST_TIME_MAX,
+    BOOST_TIME_MIN,
+    BOOST_TIME_STEP,
+    POWER_LIMIT_MAX,
+    RUNBACK_TIME_DEFAULT,
+    RUNBACK_TIME_MAX,
+    RUNBACK_TIME_STEP,
+    runback_max_minutes,
 )
+from smartbox.device.codes import accepts_extra_options
+from smartbox.device.profile import ControllerLimits, resolve_profile
 from smartbox.protocol.errors import SmartboxError
 from smartbox.protocol.values import (
     celsius_to_node_units,
     node_units_to_celsius,
     parse_number,
-    parse_number_or_none,
 )
 
-from .adapter import (
-    SmartboxBoxAdapterEntity,
-    SmartboxNodeAdapterEntity,
-    extra_temp_from_node_units,
-    node_boost_params,
-    node_max_stemp_limit,
-    node_max_stemp_limit_c,
-    node_power_limit,
-    node_runback_limits,
-    node_runback_params,
-    node_setup_float,
-    node_units,
-)
-from .const import (
-    BOOST_TIME_MIN,
-    BOOST_TIME_STEP,
-    MAX_TEMP_LIMIT_DEFAULT,
-    RUNBACK_TIME_DEFAULT,
-    RUNBACK_TIME_MAX,
-    RUNBACK_TIME_STEP,
-)
+from .adapter import SmartboxBoxAdapterEntity, SmartboxNodeAdapterEntity
+from .const import MAX_TEMP_LIMIT_DEFAULT
 from .entity_builder import EntityBuilder
 from .exceptions import validation_error
 from .identity import (
@@ -90,8 +74,8 @@ _LOGGER = logging.getLogger(__name__)
 # A client-side queue would only add latency to scenes and scripts.
 PARALLEL_UPDATES = 0
 
-# Upper bound enforced by the web app UI (cannot save a larger number).
-_MAX_POWER_LIMIT = 60000
+# Upper bound enforced by the vendor web app UI.
+_MAX_POWER_LIMIT = POWER_LIMIT_MAX
 
 
 class _DeviceScaleBounds:
@@ -243,10 +227,7 @@ def _build_node_numbers(
         node.heater_surface
         and node.boost_available
         and boost_params_available(node)
-        and (
-            not boost_params_editable(node.node_type, node.pid, node.setup)
-            or accepts_extra_options(node.pid)
-        )
+        and (not node.boost_options.params_editable or accepts_extra_options(node.pid))
     ):
         boost_entities: list[ConfigBoostDuration | ConfigBoostTemperature] = [
             ConfigBoostTemperature(
@@ -295,7 +276,7 @@ def _build_node_numbers(
             )
         )
     if prog_temps_available(node):
-        limits = controller_limits(
+        controller_profile = resolve_profile(
             node.node_type,
             node.pid,
             node.version.get("fw_version"),
@@ -314,7 +295,7 @@ def _build_node_numbers(
                 ("eco", ProgEcoTemperature),
                 ("comfort", ProgComfortTemperature),
             )
-            if profile_bounds(limits, profile) is not None
+            if controller_profile.profile_bounds(profile) is not None
         ]
         if prog_entities:
             groups.append((cast("list[Entity]", prog_entities), True))
@@ -348,7 +329,7 @@ class PowerLimit(SmartboxBoxAdapterEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Update the current value."""
-        await self._runtime.engine.set_power_limit(self._dev_id, int(value))
+        await self._runtime.session.writes.set_power_limit(self._dev_id, int(value))
 
 
 class NodePowerLimit(SmartboxNodeNumberEntity):
@@ -373,11 +354,11 @@ class NodePowerLimit(SmartboxNodeNumberEntity):
     @property
     def native_value(self) -> float | None:
         """Return the node's limit from the store."""
-        return node_power_limit(self._node_state())
+        return self._node_view.power_limit()
 
     async def async_set_native_value(self, value: float) -> None:
         """Update the node's limit."""
-        await self._runtime.engine.set_node_power_limit(
+        await self._runtime.session.writes.set_node_power_limit(
             self._dev_id, self._ref, int(value)
         )
 
@@ -400,25 +381,23 @@ class ConfigBoostTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
     @property
     def _stores_locally(self) -> bool:
         """Whether this controller takes the value per activation."""
-        state = self._node_state()
-        setup = state.setup if state is not None else self._node.setup
-        return not boost_params_editable(self._node.node_type, self._live_pid, setup)
+        options = self._boost_options()
+        return not options.params_editable
 
     @property
     def _device_scale_bounds(self) -> tuple[float, float, float]:
         """Return the controller's boost-temperature range."""
-        min_c, max_c = boost_temperature_bounds(self._controller_limits())
+        min_c, max_c = self._controller_profile().boost_bounds
         return self._bounds_from_celsius(min_c, max_c, 0.5, 1.0)
 
     @property
     def native_value(self) -> float | None:
         """Return the current boost temperature."""
-        state = self._node_state()
         if self._stores_locally:
             pref = self._runtime.boost_prefs.get(self._node.node_id).boost_temp_c
             if pref is not None:
-                return celsius_to_node_units(pref, node_units(state) or "C")
-        boost_temp, _boost_minutes = node_boost_params(state)
+                return celsius_to_node_units(pref, self._node_view.units() or "C")
+        boost_temp, _boost_minutes = self._node_view.boost_params()
         return boost_temp
 
     @property
@@ -442,18 +421,17 @@ class ConfigBoostTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
                 max=f"{self.native_max_value:g}",
                 unit=self.native_unit_of_measurement or "",
             )
-        state = self._node_state()
         if self._stores_locally:
-            units = node_units(state) or "C"
+            units = self._node_view.units() or "C"
             value_c = node_units_to_celsius(value, units) if units == "F" else value
             await self._runtime.boost_prefs.async_update(
                 self._node.node_id, boost_temp_c=value_c
             )
             return
-        await self._runtime.engine.set_extra_options(
+        await self._runtime.session.writes.set_extra_options(
             self._dev_id,
             self._ref,
-            {"boost_temp": f"{extra_temp_from_node_units(state, value):.1f}"},
+            {"boost_temp": f"{self._node_view.extra_temp_from_node_units(value):.1f}"},
         )
 
 
@@ -465,15 +443,14 @@ class ConfigBoostDuration(SmartboxNodeNumberEntity):
     _attr_device_class = NumberDeviceClass.DURATION
 
     _attr_native_min_value: float = BOOST_TIME_MIN
-    _attr_native_max_value: float = 1440.0
+    _attr_native_max_value: float = float(BOOST_TIME_MAX)
     _attr_native_step: float = BOOST_TIME_STEP
 
     @property
     def _stores_locally(self) -> bool:
         """Whether this controller takes the value per activation."""
-        state = self._node_state()
-        setup = state.setup if state is not None else self._node.setup
-        return not boost_params_editable(self._node.node_type, self._live_pid, setup)
+        options = self._boost_options()
+        return not options.params_editable
 
     @property
     def native_max_value(self) -> float:
@@ -483,12 +460,11 @@ class ConfigBoostDuration(SmartboxNodeNumberEntity):
     @property
     def native_value(self) -> float | None:
         """Return the current boost duration."""
-        state = self._node_state()
         if self._stores_locally:
             pref = self._runtime.boost_prefs.get(self._node.node_id).boost_time
             if pref is not None:
                 return float(pref)
-        _boost_temp, boost_minutes = node_boost_params(state)
+        _boost_temp, boost_minutes = self._node_view.boost_params()
         return boost_minutes
 
     async def async_set_native_value(self, value: float) -> None:
@@ -510,7 +486,7 @@ class ConfigBoostDuration(SmartboxNodeNumberEntity):
                 self._node.node_id, boost_time=int(value)
             )
             return
-        await self._runtime.engine.set_extra_options(
+        await self._runtime.session.writes.set_extra_options(
             self._dev_id, self._ref, {"boost_time": int(value)}
         )
 
@@ -532,10 +508,9 @@ class ConfigRunbackTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
     @property
     def _device_scale_bounds(self) -> tuple[float, float, float]:
         """Return the runback temperature range in the node's scale."""
-        state = self._node_state()
         limits = self._controller_limits()
-        min_temp, max_temp = node_runback_limits(state)
-        units = node_units(state)
+        min_temp, max_temp = self._node_view.runback_limits()
+        units = self._node_view.units()
         if min_temp is None:
             min_c = limits.min_c
         else:
@@ -549,11 +524,10 @@ class ConfigRunbackTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
     @property
     def native_value(self) -> float | None:
         """Return the runback temperature."""
-        state = self._node_state()
         pref = self._runtime.boost_prefs.get(self._node.node_id).runback_temp_c
         if pref is not None:
-            return celsius_to_node_units(pref, node_units(state) or "C")
-        temperature, _minutes = node_runback_params(state)
+            return celsius_to_node_units(pref, self._node_view.units() or "C")
+        temperature, _minutes = self._node_view.runback_params()
         return temperature
 
     @property
@@ -573,8 +547,7 @@ class ConfigRunbackTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
                 max=f"{self.native_max_value:g}",
                 unit=self.native_unit_of_measurement or "",
             )
-        state = self._node_state()
-        units = node_units(state) or "C"
+        units = self._node_view.units() or "C"
         value_c = node_units_to_celsius(value, units) if units == "F" else value
         await self._runtime.boost_prefs.async_update(
             self._node.node_id, runback_temp_c=value_c
@@ -601,14 +574,7 @@ class ConfigRunbackDuration(SmartboxNodeNumberEntity):
     @property
     def native_max_value(self) -> float:
         """Return the node's ``max_runback_time`` ceiling when present."""
-        state = self._node_state()
-        setup = state.setup if state is not None else self._node.setup
-        extra = setup.get("extra_options")
-        raw = extra.get("max_runback_time") if isinstance(extra, Mapping) else None
-        value = parse_number_or_none(raw)
-        if value is None:
-            return float(RUNBACK_TIME_MAX)
-        return float(max(value, RUNBACK_TIME_DEFAULT))
+        return float(runback_max_minutes(self._facts))
 
     @property
     def native_value(self) -> float | None:
@@ -647,13 +613,13 @@ class AwayOffset(_DeviceScaleBounds, SmartboxNodeNumberEntity):
 
     _attr_mode = NumberMode.SLIDER
 
-    _C_SCALE_BOUNDS = (0.0, 5.0, 0.5)
-    _F_SCALE_BOUNDS = (0.0, 9.0, 1.0)
+    _C_SCALE_BOUNDS = AWAY_OFFSET_BOUNDS_C
+    _F_SCALE_BOUNDS = AWAY_OFFSET_BOUNDS_F
 
     @property
     def native_value(self) -> float | None:
         """Return the current away offset."""
-        return node_setup_float(self._node_state(), "away_offset")
+        return self._node_view.setup_float("away_offset")
 
     @property
     def native_unit_of_measurement(self) -> str:
@@ -664,7 +630,9 @@ class AwayOffset(_DeviceScaleBounds, SmartboxNodeNumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Set the away offset."""
-        await self._runtime.engine.set_away_offset(self._dev_id, self._ref, value)
+        await self._runtime.session.writes.set_away_offset(
+            self._dev_id, self._ref, value
+        )
 
 
 class MaxTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
@@ -686,13 +654,13 @@ class MaxTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
     @property
     def _device_scale_bounds(self) -> tuple[float, float, float]:
         """Return the controller's max-limit range."""
-        min_c, max_c = max_limit_bounds(self._controller_limits())
+        min_c, max_c = self._controller_profile().max_limit_bounds
         return self._bounds_from_celsius(min_c, max_c, 1.0, 2.0)
 
     @property
     def native_value(self) -> float | None:
         """Return the current maximum target temperature."""
-        return node_max_stemp_limit(self._node_state())
+        return self._node_view.max_stemp_limit()
 
     @property
     def native_unit_of_measurement(self) -> str:
@@ -703,14 +671,8 @@ class MaxTemperature(_DeviceScaleBounds, SmartboxNodeNumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Set the maximum target temperature."""
-        profile = self._controller_profile(max_limit_c=value)
-        await self._runtime.engine.set_max_stemp_limit(
-            self._dev_id,
-            self._ref,
-            value,
-            node_units(self._node_state()),
-            bounds_c=profile.prog_bounds,
-            offset_c=profile.limits.profile_offset_c,
+        await self._runtime.session.writes.set_max_stemp_limit(
+            self._dev_id, self._ref, value
         )
 
 
@@ -736,8 +698,9 @@ class ProgTemperatureBase(_DeviceScaleBounds, SmartboxNodeNumberEntity):
     @property
     def _device_scale_bounds(self) -> tuple[float, float, float]:
         """Return the controller's bounds for this programme profile."""
-        state = self._node_state()
-        profile = self._controller_profile(max_limit_c=node_max_stemp_limit_c(state))
+        profile = self._controller_profile(
+            max_limit_c=self._node_view.max_stemp_limit_c()
+        )
         bounds = (profile.prog_bounds or {}).get(self.status_key)
         if bounds is None:
             return super()._device_scale_bounds
@@ -770,20 +733,13 @@ class ProgTemperatureBase(_DeviceScaleBounds, SmartboxNodeNumberEntity):
             for key in ("ice_temp", "eco_temp", "comf_temp")
         }
         current[self.status_key] = value
-        state = self._node_state()
-        setup_units = state.setup.get("units") if state is not None else None
-        units = status.get("units") or setup_units or "C"
-        profile = self._controller_profile(max_limit_c=node_max_stemp_limit_c(state))
-        await self._runtime.engine.set_prog_temps(
+        await self._runtime.session.writes.set_prog_temps(
             self._dev_id,
             self._ref,
             ice_temp=current["ice_temp"],
             eco_temp=current["eco_temp"],
             comf_temp=current["comf_temp"],
-            units=units,
             changed=self.status_key,
-            bounds_c=profile.prog_bounds,
-            offset_c=profile.limits.profile_offset_c,
         )
 
 

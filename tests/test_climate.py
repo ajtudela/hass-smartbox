@@ -56,10 +56,10 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 import pytest
 from smartbox.core.engine import SmartboxEngine
 from smartbox.core.state import NodeState, node_key
+from smartbox.device import NodeView
 from smartbox.protocol.client import NodeRef
 from smartbox.protocol.events import Snapshot, Update
 
-from custom_components.smartbox.adapter import node_boost_params
 from custom_components.smartbox.boost_prefs import NodeBoostPrefs
 from custom_components.smartbox.climate import SmartboxHeater
 from custom_components.smartbox.const import (
@@ -85,10 +85,15 @@ from tests.mocks import (
 from tests.stack import (
     NoopFanout,
     confirm_write,
+    deliver_update,
     engine_with_node,
+    make_device,
+    make_node,
+    node_with,
     push_status,
     ref,
     seed_stack,
+    session_for,
 )
 from tests.test_utils import (
     armed_deadlines,
@@ -129,8 +134,11 @@ async def smartbox_stack(hass, mock_smartbox, config_entry):
 def test_locked_attribute_normalizes_int(locked, expected):
     """An acm-style 0/1 locked value becomes a real bool on climate."""
     heater = object.__new__(SmartboxHeater)
-    heater._node = SimpleNamespace(
-        node_type=SmartboxNodeType.HTR, get_model_code=lambda *_args: None
+    heater._node = make_node(
+        make_device(),
+        node_type=SmartboxNodeType.HTR,
+        pid="04020000",
+        fw_version="1.9",
     )
     heater._node_state = lambda: NodeState(status={"locked": locked})
     assert heater.extra_state_attributes[ATTR_LOCKED] is expected
@@ -210,7 +218,7 @@ async def test_basic_climate(hass, smartbox_stack, mock_smartbox, caplog):
             _check_state(hass, mock_node, mock_node_status, state)
 
             # the transport is supervised (the old socket.run await)
-            assert runtime.engine.supervision_task is not None
+            assert runtime.session.supervision_task is not None
 
             # mtemp bump arrives as a websocket status frame
             frame = dict(mock_node_status)
@@ -377,7 +385,7 @@ async def test_write_on_lost_node_stays_unavailable(
     # Invoke the entity method directly to exercise the real write path.
     await climate_entity.async_set_hvac_mode(HVACMode.OFF)
     # The verification GET returns no evidence -> still Unavailable.
-    await until(lambda: not armed_deadlines(runtime.engine, "write"))
+    await until(lambda: not armed_deadlines(runtime.session, "write"))
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
 
@@ -418,7 +426,7 @@ async def test_write_on_live_node_stays_available(hass, smartbox_stack, mock_sma
 
     await confirm_write(hass, runtime, fake, mock_device["dev_id"], mock_node)
     # the confirming frame cancels the pending confirmation (bounded poll)
-    await until(lambda: not armed_deadlines(runtime.engine, "write"))
+    await until(lambda: not armed_deadlines(runtime.session, "write"))
     state = hass.states.get(entity_id)
     assert state.state == HVACMode.OFF  # write applied, not flipped dead
 
@@ -583,7 +591,8 @@ async def test_set_temperature_in_auto_engages_modified_auto(
     # setup frame carries the FULL merged setup (wire semantics).
     setup = dict(await fake.get_node_setup(mock_device["dev_id"], ref(mock_node)))
     setup["modified_auto_span"] = 6
-    await runtime.transport.deliver_update(
+    await deliver_update(
+        runtime,
         mock_device["dev_id"],
         f"/{mock_node['type']}/{mock_node['addr']}/setup",
         setup,
@@ -683,8 +692,8 @@ async def test_away(hass, smartbox_stack, mock_smartbox):
 
     mock_device_1 = (await mock_smartbox.session.get_devices())[0]
     # Away is a device-level frame (the old dev_data update)
-    await runtime.transport.deliver_update(
-        mock_device_1["dev_id"], "/mgr/away_status", {"away": True}
+    await deliver_update(
+        runtime, mock_device_1["dev_id"], "/mgr/away_status", {"away": True}
     )
     await hass.async_block_till_done()
     # check all device_1's climate entities are away but device_2's are not
@@ -896,8 +905,8 @@ async def _push_haverland_pid(hass, runtime, dev_id, node):
     The htr_mod setpoint policy is gated on ``pid[2:4]`` (0A = heater module),
     so a test node needs the version slot a live box pushes.
     """
-    await runtime.transport.deliver_update(
-        dev_id, f"/{node['type']}/{node['addr']}/version", {"pid": "010A0000"}
+    await deliver_update(
+        runtime, dev_id, f"/{node['type']}/{node['addr']}/version", {"pid": "010A0000"}
     )
     await hass.async_block_till_done()
 
@@ -987,8 +996,11 @@ async def test_htr_mod_non_haverland_product_keeps_the_generic_grid(
     assert DOMAIN in hass.config.components
     nodes = await mock_smartbox.session.get_nodes("device_2")
     node = nodes[1]  # selected comfort, comfort_temp "20.3"
-    await runtime.transport.deliver_update(
-        "device_2", f"/{node['type']}/{node['addr']}/version", {"pid": "08990000"}
+    await deliver_update(
+        runtime,
+        "device_2",
+        f"/{node['type']}/{node['addr']}/version",
+        {"pid": "08990000"},
     )
     await hass.async_block_till_done()
     status = await fake.get_node_status("device_2", ref(node))
@@ -1385,21 +1397,37 @@ def _entity_with_world(
 
 
 def _heater_over_engine(
-    engine: SmartboxEngine, node_type: str = "other", *, pid: str = "pid"
+    engine: SmartboxEngine,
+    node_type: str = "other",
+    *,
+    pid: str = "pid",
+    reseller: SimpleNamespace | None = None,
 ) -> SmartboxHeater:
     """Build a SmartboxHeater over an engine whose world is already installed."""
-    node = MagicMock()
-    node.node_type = node_type
-    node.name = "node"
-    node.node_id = f"{DEV}_0"
-    node.addr = 0
-    node.dev_id = DEV
-    node.reseller = SimpleNamespace(web_url="https://web_url/", name="Test API name")
-    node.home_id = "home_1"
-    node.pid = pid
-    node.hw_version = "hw"
+    states = engine.world.devices[DEV].node_states
+    state = states.get(f"{node_type}/0") or next(iter(states.values()))
+    device = make_device(
+        dev_id=DEV,
+        name="Box",
+        home_id="home_1",
+        reseller=reseller
+        or SimpleNamespace(web_url="https://web_url/", name="Test API name"),
+    )
+    node = make_node(
+        device,
+        node_type=node_type,
+        addr=0,
+        name="node",
+        pid=pid,
+        fw_version="1.9",
+        setup=state.setup,
+        status=state.status,
+    )
     return SmartboxHeater(
-        node, MagicMock(), SimpleNamespace(engine=engine), NoopFanout()
+        node,
+        MagicMock(),
+        SimpleNamespace(session=session_for(engine, node)),
+        NoopFanout(),
     )
 
 
@@ -1829,7 +1857,8 @@ async def test_max_temp_clamped_by_device_limit(hass, smartbox_stack, mock_smart
     # entity without a restart (the fan-out delivers setup frames too).
     changed = dict(setup)
     changed["max_stemp_limit"] = "27.0"
-    await runtime.transport.deliver_update(
+    await deliver_update(
+        runtime,
         mock_device["dev_id"],
         f"/{mock_node['type']}/{mock_node['addr']}/setup",
         changed,
@@ -2066,6 +2095,23 @@ async def test_advanced_slot_temperature_is_not_editable():
     assert err.value.translation_key == "advanced_slot_temperature_fixed"
 
 
+async def test_setpoint_key_error_gets_the_report_link():
+    """An unknown status key keeps its name and points at the issue tracker."""
+    entity = _entity_with_world(
+        {"mode": "manual", "units": "C", "stemp": "20.0", "mtemp": "19.0"}
+    )
+    with (
+        patch.object(
+            entity._runtime.session.writes,
+            "set_setpoint",
+            AsyncMock(side_effect=KeyError("eco_offset")),
+        ),
+        pytest.raises(KeyError, match="eco_offset") as err,
+    ):
+        await entity.async_set_temperature(temperature=21.0)
+    assert "please report" in str(err.value)
+
+
 async def test_non_full_nodes_refuse_the_full_boost_modes():
     """The private mode activators keep their translated capability guard."""
     entity = _entity_with_world(
@@ -2077,7 +2123,7 @@ async def test_non_full_nodes_refuse_the_full_boost_modes():
         (entity._async_activate_advanced_slot, "advanced_slot_requires_full_boost"),
     ):
         with pytest.raises(HomeAssistantError) as err:
-            await activate(entity._runtime.engine)
+            await activate(entity._runtime.session.writes)
         assert err.value.translation_key == key
 
 
@@ -2107,7 +2153,7 @@ async def test_fixed_time_boost_editor_does_not_post_temp_and_time():
         },
         pid="011D",
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with (
         patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode,
         patch.object(engine, "set_setpoint", AsyncMock()),
@@ -2137,7 +2183,7 @@ async def test_lhz_relay_config_three_activates_with_temp_and_time():
         setup={"extra_options": {"boost_temp": "21.0", "boost_time": 60}},
         pid="01360000",
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode:
         await entity.async_set_preset_mode(PRESET_BOOST)
     _args, kwargs = set_boost_mode.await_args
@@ -2208,7 +2254,7 @@ def test_boost_defaults_convert_celsius_extra_options_on_fahrenheit_nodes():
     )
     assert entity._boost_available is True
     # 21 C -> 70 F, not a raw 21 F
-    assert node_boost_params(entity._node_state())[0] == 70.0
+    assert NodeView(entity._node_state()).boost_params()[0] == 70.0
 
 
 def test_runback_min_prefers_the_setback_temperature():
@@ -2333,7 +2379,7 @@ async def test_home_preset_clears_boost_and_easy_runback():
         },
         pid="0134",
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with (
         patch.object(engine, "set_boost", AsyncMock()) as set_boost,
         patch.object(engine, "set_runback", AsyncMock()) as set_runback,
@@ -2378,7 +2424,7 @@ async def test_triac_full_boost_uses_the_legacy_dispatch():
         setup={"factory_options": {"boost_config": 3}},
         pid="011A",
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with patch.object(engine, "set_boost", AsyncMock()) as set_boost:
         await entity.async_set_preset_mode(PRESET_BOOST)
     args, kwargs = set_boost.await_args
@@ -2403,7 +2449,7 @@ async def test_haverland_fixed_time_full_config_uses_the_boost_mode_endpoint():
         setup={"factory_options": {"boost_config": 3}},
         pid="011D",
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode:
         await entity.async_set_preset_mode(PRESET_BOOST)
     args, kwargs = set_boost_mode.await_args
@@ -2434,7 +2480,7 @@ async def test_full_boost_wifi_activation_carries_the_stored_parameters():
         },
         pid="0134",
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode:
         await entity.async_set_preset_mode(PRESET_BOOST)
     _args, kwargs = set_boost_mode.await_args
@@ -2465,7 +2511,7 @@ async def test_full_boost_ui_parameters_override_the_device_defaults():
         boost_temp_c=23.0,
         boost_time=120,
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode:
         await entity.async_set_preset_mode(PRESET_BOOST)
     _args, kwargs = set_boost_mode.await_args
@@ -2490,7 +2536,7 @@ async def test_full_fixed_boost_posts_no_parameters():
         boost_temp_c=23.0,
         boost_time=120,
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode:
         await entity.async_set_preset_mode(PRESET_BOOST)
     _args, kwargs = set_boost_mode.await_args
@@ -2515,7 +2561,7 @@ async def test_full_boost_without_an_advertised_mode_is_refused():
         boost_temp_c=23.0,
         boost_time=120,
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with (
         patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode,
         pytest.raises(ServiceValidationError),
@@ -2540,7 +2586,7 @@ async def test_full_runback_uses_the_runback_preferences():
         runback_temp_c=18.0,
         runback_time=60,
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode:
         await entity.async_set_preset_mode(PRESET_RUNBACK)
     _args, kwargs = set_boost_mode.await_args
@@ -2565,7 +2611,7 @@ async def test_runback_duration_must_be_on_the_30_minute_grid():
         runback_temp_c=18.0,
         runback_time=45,
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with (
         patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode,
         pytest.raises(ServiceValidationError),
@@ -2587,7 +2633,7 @@ async def test_triac_full_boost_temperature_does_not_post_boost_mode():
         setup={"factory_options": {"boost_config": 3}},
         pid="011A",
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with (
         patch.object(engine, "set_boost_mode", AsyncMock()) as set_boost_mode,
         patch.object(engine, "set_setpoint", AsyncMock()) as set_setpoint,
@@ -2605,7 +2651,7 @@ async def test_direct_boost_preset_without_boost_is_refused(pid):
         setup={"factory_options": {"boost_config": 3}},
         pid=pid,
     )
-    engine = entity._runtime.engine
+    engine = entity._runtime.session.writes
     with (
         patch.object(engine, "set_boost", AsyncMock()) as set_boost,
         pytest.raises(HomeAssistantError) as err,
@@ -2638,6 +2684,25 @@ def test_lhz_relay_config_three_keeps_the_boost_mode_surface():
     )
     assert entity._boost_available is True
     assert entity.supports_boost_mode is True
+
+
+def test_electrorad_storage_below_firmware_1_8_hides_climate_boost():
+    """The climate preset uses the same brand-aware storage gate as the switch."""
+    engine = engine_with_node(
+        dev_id=DEV,
+        node_type="acm",
+        status={"units": "C", "mode": "off"},
+        setup={"factory_options": {"boost_config": 0}},
+        version={"pid": "081C0000", "fw_version": "1.7"},
+    )
+    entity = _heater_over_engine(
+        engine,
+        "acm",
+        pid="081C0000",
+        reseller=SimpleNamespace(name="Electrorad", web_url="https://web_url/"),
+    )
+    assert entity._boost_available is False
+    assert PRESET_BOOST not in entity.preset_modes
 
 
 def test_storage_config_three_has_no_full_boost_surface():
@@ -2692,8 +2757,7 @@ def test_htr_mod_manual_off_profile_reports_off_not_heating():
         },
         node_type="htr_mod",
     )
-    entity._node.pid = "010A"
-    entity._node.get_model_code = lambda *_args: "0A"
+    entity._node = node_with(entity._node, pid="010A")
     assert entity.hvac_mode == HVACMode.OFF
     assert entity.hvac_action == HVACAction.OFF
     assert entity.native_target_temperature is None
@@ -2716,8 +2780,7 @@ def test_htr_mod_auto_off_slot_keeps_auto_mode():
         },
         node_type="htr_mod",
     )
-    entity._node.pid = "010A"
-    entity._node.get_model_code = lambda *_args: "0A"
+    entity._node = node_with(entity._node, pid="010A")
     assert entity.hvac_mode == HVACMode.AUTO
     assert entity.hvac_action == HVACAction.OFF
     assert entity.native_target_temperature is None
@@ -2730,7 +2793,7 @@ async def test_classic_accumulator_turn_on_uses_heat():
         node_type="acm",
         setup={"factory_options": {"ui_mode": 2}},
     )
-    entity._node.pid = "0814"
+    entity._node = node_with(entity._node, pid="0814")
     entity.async_set_hvac_mode = AsyncMock()
     assert HVACMode.AUTO not in entity.hvac_modes
     await entity.async_turn_on()
@@ -2743,8 +2806,8 @@ async def test_classic_accumulator_hides_temperature_surface():
         {"mode": "manual", "target_charge_per": 50, "mtemp": "18.0"},
         node_type="acm",
         setup={"factory_options": {"ui_mode": 2}},
+        pid="0814",
     )
-    entity._node.pid = "0814"
     assert not entity.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE
     with pytest.raises(HomeAssistantError):
         await entity.async_set_temperature(**{ATTR_TEMPERATURE: 20.0})

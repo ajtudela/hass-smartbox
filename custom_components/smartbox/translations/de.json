@@ -112,6 +112,9 @@
       "ventilation": {
         "name": "Lüftung"
       },
+      "heating": {
+        "name": "Heizen"
+      },
       "resistor": {
         "name": "Heizwiderstand"
       }
@@ -172,6 +175,9 @@
       },
       "actual_duty_cycle": {
         "name": "Tatsächlicher Einschaltzyklus"
+      },
+      "temperature_offset": {
+        "name": "Temperatur-Offset"
       },
       "power_level_limit": {
         "name": "Leistungsstufenbegrenzung"
@@ -346,9 +352,6 @@
     }
   },
   "exceptions": {
-    "ws_user_unsupported": {
-      "message": "Der API-Host dieses Anbieters unterstützt den erforderlichen Websocket-Transport nicht: {error}"
-    },
     "preset_mode_unsupported": {
       "message": "Dieser Thermostat unterstützt keine Voreinstellungen"
     },

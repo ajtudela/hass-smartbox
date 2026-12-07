@@ -17,6 +17,7 @@ from smartbox.protocol import timing
 from smartbox.protocol.client import NodeRef
 from smartbox.protocol.errors import SmartboxError, TransportUnavailableError
 from smartbox.protocol.events import Snapshot
+from smartbox.session import SessionWrites
 
 from tests.fake_api import FakeSmartbox
 from tests.fake_transport import FakeTransport
@@ -559,8 +560,9 @@ async def test_full_boost_uses_the_boost_mode_endpoint():
     engine, _recorder, _fake, transport = await make_host_engine(
         host, setup={"factory_options": {"boost_config": 3}}
     )
+    writes = SessionWrites(engine)
     try:
-        await engine.set_boost(
+        await writes.set_boost(
             "dev1", NODE_REF, on=True, temperature=21.5, time_minutes=120
         )
         assert host.posts == [
@@ -581,7 +583,7 @@ async def test_full_boost_uses_the_boost_mode_endpoint():
         )
         assert armed_deadlines(engine, "write") == []
 
-        await engine.set_boost("dev1", NODE_REF, on=False)
+        await writes.set_boost("dev1", NODE_REF, on=False)
         assert host.posts[-1] == (
             "devs/dev1/htr/2/boost_mode",
             {"active": False},
@@ -597,8 +599,9 @@ async def test_set_temp_and_time_boost_rewrites_the_setup_then_the_status():
     engine, _recorder, _fake, _transport = await make_host_engine(
         host, setup={"factory_options": {"boost_config": 2}}
     )
+    writes = SessionWrites(engine)
     try:
-        await engine.set_boost(
+        await writes.set_boost(
             "dev1", NODE_REF, on=True, temperature=21.0, time_minutes=60
         )
         assert [path for path, _body in host.posts] == [

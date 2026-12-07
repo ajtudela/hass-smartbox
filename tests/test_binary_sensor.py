@@ -19,7 +19,7 @@ from tests.mocks import (
     get_device_by_identifier,
     get_entity_id_from_unique_id,
 )
-from tests.stack import push_status, ref, seed_stack
+from tests.stack import deliver_update, push_status, ref, seed_stack
 
 
 @pytest.fixture
@@ -48,14 +48,14 @@ async def test_connected_sensor_updates_without_polling(
     assert hass.states.get(entity_id).state == "on"
 
     # Simulate connectivity loss arriving over the websocket: no poll happens.
-    await runtime.transport.deliver_update(
-        device_dict["dev_id"], "/connected", {"connected": False}
+    await deliver_update(
+        runtime, device_dict["dev_id"], "/connected", {"connected": False}
     )
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "off"
 
-    await runtime.transport.deliver_update(
-        device_dict["dev_id"], "/connected", {"connected": True}
+    await deliver_update(
+        runtime, device_dict["dev_id"], "/connected", {"connected": True}
     )
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "on"
@@ -76,8 +76,8 @@ async def test_connected_false_does_not_take_the_box_controls_offline(
     runtime, _fake = await seed_stack(hass, mock_smartbox)
     device_dict = (await mock_smartbox.session.get_devices())[0]
 
-    await runtime.transport.deliver_update(
-        device_dict["dev_id"], "/connected", {"connected": False}
+    await deliver_update(
+        runtime, device_dict["dev_id"], "/connected", {"connected": False}
     )
     await hass.async_block_till_done()
 

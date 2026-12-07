@@ -1,12 +1,11 @@
 """Tests for the integration's ws_user supervision wiring.
 
-Exercises the capability probe at setup (via ``_async_build_runtime``
-with the token/probe seams patched), and the adapter monitor over the
-engine's supervision task: IN-PLACE recovery of a mid-run terminal
-TransportUnsupportedError (re-probe + re-supervise, never an entry
-reload), the repair issue raised once per failing streak, reauth on
-rejected credentials, and the capped re-probe backoff. The real-hardware
-soak (Phase 4) covers what mocks cannot.
+Exercises runtime construction (grant + discovery, with no separate probe
+socket), and the adapter monitor over the engine's supervision task:
+IN-PLACE recovery of a mid-run terminal TransportUnsupportedError
+(re-supervise, never an entry reload), the repair issue raised once per
+failing streak, reauth on rejected credentials, and the capped re-probe
+backoff. The real-hardware soak (Phase 4) covers what mocks cannot.
 """
 
 import asyncio
@@ -21,14 +20,13 @@ import pytest
 from smartbox.core.engine import SmartboxEngine
 from smartbox.protocol import (
     AuthError,
-    SmartboxError,
     TokenBundle,
-    TransportUnavailableError,
     TransportUnsupportedError,
     WsUserTransport,
     timing,
 )
 from smartbox.protocol.client import SmartboxClient
+from smartbox.session import SmartboxSession
 
 import custom_components.smartbox as smartbox_init
 from custom_components.smartbox import (
@@ -44,6 +42,7 @@ from custom_components.smartbox.reseller import (
     reseller_from_entry_data,
 )
 from tests.fake_transport import FakeTransport
+from tests.stack import session_for
 from tests.test_utils import until
 
 _PROBE_TOKEN = "hdr.eyJ1c2VySWQiOiJ1In0.sig"
@@ -68,18 +67,12 @@ def _patch_identity_reads():
     )
 
 
-def _patch_probe(side_effect=None):
-    """Patch the two new-stack network seams: grant + probe."""
+def _patch_grant():
+    """Stub the password grant; discovery is stubbed separately."""
     return (
         patch(
             "smartbox.protocol.auth.TokenManager.get_token",
             new=AsyncMock(return_value=_token_bundle()),
-        ),
-        patch(
-            "custom_components.smartbox.check_ws_user_support",
-            new=side_effect
-            if isinstance(side_effect, AsyncMock)
-            else AsyncMock(side_effect=side_effect),
         ),
     )
 
@@ -117,63 +110,23 @@ class _ScriptedTransport:
 
 def _runtime_for(engine, transport):
     """Build a SmartboxRuntime whose engine supervises the scripted transport."""
-    runtime = smartbox_init.SmartboxRuntime(
-        engine=engine,
-        client=MagicMock(),
-        transport=transport,
-        auth=MagicMock(),
+    session = session_for(engine, transport=transport)
+    session.resume()
+    return smartbox_init.SmartboxRuntime(
+        session=session,
         token_store=MagicMock(),
         boost_prefs=MagicMock(),
-        token_origin="granted",
         identity=MagicMock(),
-        fanout=smartbox_init.EngineChangeFanOut(engine),
+        fanout=smartbox_init.EngineChangeFanOut(session),
         membership=MagicMock(),
         late_pid=MagicMock(),
         entity_builder=MagicMock(),
         history=HistoryImport([], {}),
         entry_data={},
     )
-    engine.supervise(transport)
-    return runtime
 
 
-# --- setup-path capability probe ---
-
-
-@pytest.mark.asyncio
-async def test_build_runtime_probe_unsupported_raises(hass, config_entry, reseller):
-    """A deterministic probe rejection propagates raw (setup maps it)."""
-    with contextlib.ExitStack() as stack:
-        for seam in (
-            *_patch_probe(TransportUnsupportedError("404")),
-            *_patch_identity_reads(),
-        ):
-            stack.enter_context(seam)
-        with pytest.raises(TransportUnsupportedError):
-            await _async_build_runtime(hass, config_entry)
-
-
-@pytest.mark.parametrize(
-    ("exc", "match"),
-    [
-        # One no-demotion path: the builder never demotes
-        # non-deterministic trouble; async_setup_entry's except tuple
-        # turns it into ConfigEntryNotReady.
-        (OSError("network unreachable"), "network unreachable"),
-        (TransportUnavailableError("boom"), "boom"),
-        (SmartboxError("proxy 502"), "proxy 502"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_build_runtime_probe_transient_propagates_raw(
-    hass, config_entry, reseller, exc, match
-):
-    """Transient probe trouble propagates raw (setup maps it to NotReady)."""
-    with contextlib.ExitStack() as stack:
-        for seam in (*_patch_probe(exc), *_patch_identity_reads()):
-            stack.enter_context(seam)
-        with pytest.raises(type(exc), match=match):
-            await _async_build_runtime(hass, config_entry)
+# --- setup path ---
 
 
 @pytest.mark.asyncio
@@ -190,19 +143,33 @@ async def test_build_runtime_token_auth_error_propagates(hass, config_entry, res
 
 
 @pytest.mark.asyncio
-async def test_build_runtime_success_wires_stack(hass, config_entry, reseller):
-    """The happy path: probe OK returns the fully wired runtime."""
+async def test_build_runtime_opens_no_probe_socket(hass, config_entry, reseller):
+    """Entry setup leaves the probe to the supervised transport."""
+    probe = AsyncMock()
     with contextlib.ExitStack() as stack:
-        for seam in (*_patch_probe(), *_patch_identity_reads()):
+        for seam in (*_patch_grant(), *_patch_identity_reads()):
+            stack.enter_context(seam)
+        stack.enter_context(
+            patch("smartbox.protocol.ws_user.check_ws_user_support", probe)
+        )
+        await _async_build_runtime(hass, config_entry)
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_build_runtime_success_wires_stack(hass, config_entry, reseller):
+    """The happy path: grant + discovery returns the fully wired runtime."""
+    with contextlib.ExitStack() as stack:
+        for seam in (*_patch_grant(), *_patch_identity_reads()):
             stack.enter_context(seam)
         runtime = await _async_build_runtime(hass, config_entry)
-    assert isinstance(runtime.transport, WsUserTransport)
-    assert isinstance(runtime.engine, SmartboxEngine)
-    assert runtime.auth is runtime.client.auth
+    assert isinstance(runtime.session._transport, WsUserTransport)
+    assert isinstance(runtime.session, SmartboxSession)
+    assert runtime.session._auth is runtime.session._client.auth
     # The transport's token source wraps the SAME manager the client uses
     # (one manager per entry: fresh-token-per-connect feeds the ws URL, and
     # an invalidation reaches both).
-    assert runtime.transport.token_source.manager is runtime.auth
+    assert runtime.session._transport.token_source.manager is runtime.session._auth
 
 
 @pytest.mark.asyncio

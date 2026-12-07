@@ -16,18 +16,111 @@ so tests deliver the confirming ones explicitly.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from smartbox.core.engine import SmartboxEngine
 from smartbox.core.state import DeviceState, NodeState, WorldState, node_key
+from smartbox.protocol import Snapshot, Update
 from smartbox.protocol.client import NodeRef
 from smartbox.protocol.values import is_lost
+from smartbox.session import DeviceCatalog, DeviceEntry, NodeEntry, SmartboxSession
 
 from custom_components.smartbox.const import DOMAIN, SmartboxNodeType
+from custom_components.smartbox.identity import SmartboxDeviceInfo, SmartboxNodeInfo
 from tests.fake_api import FakeSmartbox
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+_UNSET = object()
+
+
+def make_device(
+    *,
+    dev_id: str = "dev",
+    name: str = "Box",
+    home_id: str | None = "home",
+    reseller: object | None = None,
+    box_power_limit_available: bool = True,
+) -> SmartboxDeviceInfo:
+    """Build a real device view over one catalog entry."""
+    return SmartboxDeviceInfo(
+        DeviceEntry(
+            dev_id=dev_id,
+            home_id=home_id,
+            name=name,
+            model_id=None,
+            sw_version=None,
+            serial_number=None,
+            reseller=reseller,  # type: ignore[arg-type]
+            box_power_limit_available=box_power_limit_available,
+        )
+    )
+
+
+def make_node(
+    device: SmartboxDeviceInfo,
+    *,
+    node_type: str,
+    addr: int = 0,
+    name: str | None = "Node",
+    pid: str | None = None,
+    fw_version: str | None = None,
+    setup: Mapping[str, object] | None = None,
+    status: Mapping[str, object] | None = None,
+) -> SmartboxNodeInfo:
+    """Build a real node view over one catalog entry."""
+    version: dict[str, str] = {}
+    if pid is not None:
+        version["pid"] = pid
+    if fw_version is not None:
+        version["fw_version"] = fw_version
+    return SmartboxNodeInfo(
+        entry=NodeEntry(
+            dev_id=device.dev_id,
+            node_type=node_type,
+            addr=addr,
+            name=name,
+            version=version,
+            setup=dict(setup or {}),
+            status=dict(status or {}),
+        ),
+        device=device,
+    )
+
+
+def node_with(
+    node: SmartboxNodeInfo,
+    *,
+    node_type: object = _UNSET,
+    name: object = _UNSET,
+    pid: object = _UNSET,
+    fw_version: object = _UNSET,
+    setup: object = _UNSET,
+    status: object = _UNSET,
+) -> SmartboxNodeInfo:
+    """Return a node view with selected discovery fields replaced."""
+    version = dict(node.entry.version)
+    if pid is not _UNSET:
+        if pid is None:
+            version.pop("pid", None)
+        else:
+            version["pid"] = str(pid)
+    if fw_version is not _UNSET:
+        if fw_version is None:
+            version.pop("fw_version", None)
+        else:
+            version["fw_version"] = str(fw_version)
+    entry = replace(
+        node.entry,
+        node_type=node.node_type if node_type is _UNSET else str(node_type),
+        name=node.entry.name if name is _UNSET else name,  # type: ignore[arg-type]
+        version=version,
+        setup=node.entry.setup if setup is _UNSET else dict(setup),  # type: ignore[arg-type]
+        status=node.entry.status if status is _UNSET else dict(status),  # type: ignore[arg-type]
+    )
+    return SmartboxNodeInfo(entry=entry, device=node.device)
 
 
 class NoopFanout:
@@ -35,6 +128,22 @@ class NoopFanout:
 
     def register_node(self, *_args):
         return lambda: None
+
+
+def session_for(
+    engine: SmartboxEngine,
+    node: SmartboxNodeInfo | None = None,
+    *,
+    transport: object | None = None,
+) -> SmartboxSession:
+    """Wrap a hand-built test engine in the session facade."""
+    catalog = DeviceCatalog()
+    if node is not None:
+        catalog = DeviceCatalog(
+            devices=(node.device.entry,),
+            nodes=(node.entry,),
+        )
+    return SmartboxSession(catalog=catalog, engine=engine, transport=transport)
 
 
 def engine_with_node(
@@ -108,6 +217,16 @@ async def build_fake_world(mock_smartbox):
     return fake
 
 
+async def deliver_snapshot(runtime, payload) -> None:
+    """Feed one snapshot through the session (the live transport's shape)."""
+    await runtime.session.ingest_event(Snapshot(payload))
+
+
+async def deliver_update(runtime, dev_id, path, body) -> None:
+    """Feed one pushed frame through the session."""
+    await runtime.session.ingest_event(Update(dev_id=dev_id, path=path, body=body))
+
+
 async def seed_stack(hass, mock_smartbox):
     """Deliver the mock world to the engine as the ws snapshot.
 
@@ -117,7 +236,7 @@ async def seed_stack(hass, mock_smartbox):
     runtime = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
     fake = await build_fake_world(mock_smartbox)
     mock_smartbox.write_router.host = fake
-    await runtime.transport.deliver_snapshot(fake.snapshot_payload())
+    await deliver_snapshot(runtime, fake.snapshot_payload())
     # Snapshots leave the availability slot unknown by design; a live
     # device's first ok push marks it available, so deliver that push.
     for device in await mock_smartbox.session.get_devices():
@@ -125,15 +244,13 @@ async def seed_stack(hass, mock_smartbox):
         for node_info in await mock_smartbox.session.get_nodes(dev_id):
             body = await fake.get_node_status(dev_id, ref(node_info))
             if not is_lost(body):
-                await runtime.transport.deliver_update(
-                    dev_id, status_path(node_info), body
-                )
+                await deliver_update(runtime, dev_id, status_path(node_info), body)
     await hass.async_block_till_done()
     return runtime, fake
 
 
 async def push_status(hass, runtime, dev_id, node_info, body) -> None:
-    await runtime.transport.deliver_update(dev_id, status_path(node_info), body)
+    await deliver_update(runtime, dev_id, status_path(node_info), body)
     await hass.async_block_till_done()
 
 
@@ -155,8 +272,8 @@ async def push_setup_update(hass, runtime, fake, dev_id, node_info, changes):
     node_ref = ref(node_info)
     body = await fake.get_node_setup(dev_id, node_ref)
     body.update(changes)
-    await runtime.transport.deliver_update(
-        dev_id, f"/{node_info['type']}/{node_info['addr']}/setup", body
+    await deliver_update(
+        runtime, dev_id, f"/{node_info['type']}/{node_info['addr']}/setup", body
     )
     await hass.async_block_till_done()
 
@@ -165,7 +282,7 @@ async def confirm_setup_write(hass, runtime, fake, dev_id, node_info):
     """Deliver the full-setup body frame that confirms a setup write."""
     node_ref = ref(node_info)
     body = await fake.get_node_setup(dev_id, node_ref)
-    await runtime.transport.deliver_update(
-        dev_id, f"/{node_info['type']}/{node_info['addr']}/setup", body
+    await deliver_update(
+        runtime, dev_id, f"/{node_info['type']}/{node_info['addr']}/setup", body
     )
     await hass.async_block_till_done()

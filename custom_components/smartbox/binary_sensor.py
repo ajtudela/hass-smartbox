@@ -1,6 +1,6 @@
 """Support for Smartbox binary sensor entities.
 
-Entities read state through the adapter's accessors over ``runtime.engine``;
+Entities read state through the adapter's accessors over ``runtime.session``;
 updates arrive via the shared ``EngineChangeFanOut``. The REST discovery
 identity is kept only for registry identity and device-info fields.
 """
@@ -15,13 +15,8 @@ from homeassistant.components.binary_sensor import (  # type: ignore[attr-define
     BinarySensorEntity,
 )
 from homeassistant.const import EntityCategory
+from smartbox.device import SetupView
 from smartbox.device.profile import controller_health_fields
-from smartbox.device.settings import pir_enabled
-from smartbox.device.storage import (
-    WATER_FULLY_READY_LEVEL,
-    WATER_READY_LEVEL,
-    is_water_storage,
-)
 from smartbox.protocol.values import parse_number_or_none
 
 from .adapter import (
@@ -33,6 +28,7 @@ from .const import SmartboxNodeType
 from .entity_builder import EntityBuilder
 from .identity import (
     extra_energy_indicator_available,
+    heating_indicator_available,
     resistor_indicator_available,
     true_radiant_indicator_available,
     ventilation_indicator_available,
@@ -114,7 +110,7 @@ def _build_node_binary_sensors(
         entities.append(WindowDetection(node, entry, runtime, fanout))
         # PIR is a controller feature, gated on extra_options.pir_enabled in
         # the app (TevolvePIRHeaterController.getStatusIndicators).
-        if pir_enabled(node.setup):
+        if SetupView(node.setup).pir_enabled:
             entities.append(PirPresence(node, entry, runtime, fanout))
     if true_radiant_indicator_available(node):
         entities.append(TrueRadiantActive(node, entry, runtime, fanout))
@@ -139,7 +135,7 @@ def _storage_binary_sensors(
     """Build the storage charge/water, E2 extra-energy and fan flags."""
     entities: list[Entity] = []
     # Water storage replaces CHARGING with active/water-ready states.
-    if is_water_storage(node.pid):
+    if node.storage.water:
         entities.append(WaterReady(node, entry, runtime, fanout))
         entities.append(WaterFullyReady(node, entry, runtime, fanout))
     else:
@@ -152,6 +148,8 @@ def _storage_binary_sensors(
         entities.append(Ventilation(node, entry, runtime, fanout))
     if resistor_indicator_available(node):
         entities.append(Resistor(node, entry, runtime, fanout))
+    if heating_indicator_available(node):
+        entities.append(Heating(node, entry, runtime, fanout))
     return entities
 
 
@@ -178,7 +176,7 @@ class Connected(SmartboxBoxAdapterEntity, BinarySensorEntity):
         Available whenever the flag is known; a dead feed is the one case where
         it is not, because the flag arrives over that feed.
         """
-        if not self._runtime.engine.feed.available:
+        if not self._runtime.session.feed.available:
             return False
         device = self._device_state()
         return device is not None and device.connected is not None
@@ -302,6 +300,17 @@ class Ventilation(SmartboxNodeBinarySensor):
     _attr_entity_registry_enabled_default = False
 
 
+class Heating(SmartboxNodeBinarySensor):
+    """The Elnur storage element is heating."""
+
+    _key = "heating"
+    payload_key = "heating"
+    _strict_true = True
+    device_class = BinarySensorDeviceClass.HEAT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+
 class Resistor(SmartboxNodeBinarySensor):
     """The Helki storage controller's electric resistor is heating."""
 
@@ -317,7 +326,14 @@ class _WaterLevelBinarySensor(SmartboxNodeBinarySensor):
     """Water-storage tank level, compared against one wire percentage."""
 
     payload_key = "charge_level"
-    _level: int
+
+    @property
+    def _level(self) -> int:
+        """Return the ready level this sensor reports."""
+        storage = self._node.storage
+        if self._key == "water_ready":
+            return storage.ready_level
+        return storage.full_level
 
     @property
     def is_on(self) -> bool | None:
@@ -332,14 +348,12 @@ class WaterReady(_WaterLevelBinarySensor):
     """Water storage: tank has reached the ready level."""
 
     _key = "water_ready"
-    _level = WATER_READY_LEVEL
 
 
 class WaterFullyReady(_WaterLevelBinarySensor):
     """Water storage: tank has reached the fully ready level."""
 
     _key = "water_fully_ready"
-    _level = WATER_FULLY_READY_LEVEL
 
 
 class PirPresence(SmartboxNodeBinarySensor):

@@ -2,7 +2,9 @@
 
 from enum import StrEnum
 
-from smartbox.core.engine import UNAVAILABLE_DELAY, WRITE_CONFIRM_TIMEOUT
+from smartbox.core import UNAVAILABLE_DELAY, WRITE_CONFIRM_TIMEOUT
+from smartbox.device import NODE_ENERGY_TYPES as _ENERGY_NODE_TYPES
+from smartbox.session import WIRE_NODE_TYPES as _WIRE_NODE_TYPES
 
 DOMAIN = "smartbox"
 
@@ -15,6 +17,11 @@ class SmartboxNodeType(StrEnum):
     HTR_MOD = "htr_mod"
     ACM = "acm"
     PMO = "pmo"
+
+
+# The wire vocabulary is owned by the library; the enum is kept aligned by
+# tests/test_lib_contract.py.
+WIRE_NODE_TYPES = _WIRE_NODE_TYPES
 
 
 ATTR_DURATION = "duration"
@@ -36,13 +43,6 @@ CONF_DISPLAY_ENTITY_PICTURES = "reseller_entity"
 CONF_TIMEDELTA_POWER = "timedelta_update_power"
 
 DEFAULT_TIMEDELTA_POWER = 60
-DEFAULT_BOOST_TIME = 60
-DEFAULT_BOOST_TEMP = 21.0
-BOOST_TIME_MIN = 60
-BOOST_TIME_STEP = 60
-RUNBACK_TIME_DEFAULT = 30
-RUNBACK_TIME_STEP = 30
-RUNBACK_TIME_MAX = 1440
 # Restore value when the maximum temperature limit is re-enabled with no
 # remembered value (the wire erases max_stemp_limit on toggle-off); matches
 # the number entity's Celsius slider cap.
@@ -66,19 +66,8 @@ HEATER_NODE_TYPES = [
 # client-data/<serial>/capabilities.json (towel rails, WiFi heater variants,
 # floor thermostats, water/solar storage, timers) are not wire node types
 # (docs/api-ws-user.md §2.5, docs/api-contract.md §3).
-WIRE_NODE_TYPES = frozenset(SmartboxNodeType)
-# Node types that carry power and sample data. THM is excluded: the app's
-# thermostat controller has no getPower()/status.power, and its per-node
-# energy view sets showsKwh=false and shows usage time instead of kWh
-# (docs/api-contract.md §5.2). Its samples still feed the home-level totals.
-ENERGY_NODE_TYPES = frozenset(
-    {
-        SmartboxNodeType.HTR,
-        SmartboxNodeType.HTR_MOD,
-        SmartboxNodeType.ACM,
-        SmartboxNodeType.PMO,
-    }
-)
+# Power/sample-capable wire types are a device fact owned by the library.
+ENERGY_NODE_TYPES = _ENERGY_NODE_TYPES
 
 
 PRESET_FROST = "frost"

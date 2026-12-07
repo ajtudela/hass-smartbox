@@ -11,7 +11,7 @@ from custom_components.smartbox.number import (
     ProgEcoTemperature,
     ProgFrostTemperature,
 )
-from tests.stack import NoopFanout, engine_with_node
+from tests.stack import NoopFanout, engine_with_node, session_for
 from tests.test_entity_surface_matrix import _node
 
 SETUP = {"units": "C", "max_stemp_limit": "23.0"}
@@ -35,7 +35,7 @@ def _entity(cls):
         version=node.version,
     )
     runtime = SimpleNamespace(
-        engine=engine, boost_prefs=None, services=None, client=None
+        session=session_for(engine, node), boost_prefs=None, services=None, client=None
     )
     entry = MagicMock()
     entry.entry_id = "entry"
@@ -57,9 +57,9 @@ def test_programme_sliders_follow_the_stored_limit() -> None:
 async def test_programme_write_uses_the_clamped_bounds() -> None:
     """The engine receives the node-limited ranges, so writes stay in range."""
     entity = _entity(ProgComfortTemperature)
-    entity._runtime.engine.set_prog_temps = AsyncMock()
+    entity._runtime.session._engine.set_prog_temps = AsyncMock()
     await entity.async_set_native_value(23.0)
-    _args, kwargs = entity._runtime.engine.set_prog_temps.await_args
+    _args, kwargs = entity._runtime.session._engine.set_prog_temps.await_args
     assert kwargs["bounds_c"] == {
         "ice_temp": (0.0, 22.0),
         "eco_temp": (0.5, 22.5),
@@ -70,9 +70,9 @@ async def test_programme_write_uses_the_clamped_bounds() -> None:
 async def test_setting_the_limit_uses_the_new_ceiling_for_correction() -> None:
     """The follow-up profile correction is sanitized against the new limit."""
     entity = _entity(MaxTemperature)
-    entity._runtime.engine.set_max_stemp_limit = AsyncMock()
+    entity._runtime.session._engine.set_max_stemp_limit = AsyncMock()
     await entity.async_set_native_value(23.0)
-    _args, kwargs = entity._runtime.engine.set_max_stemp_limit.await_args
+    _args, kwargs = entity._runtime.session._engine.set_max_stemp_limit.await_args
     assert kwargs["bounds_c"] == {
         "ice_temp": (0.0, 22.0),
         "eco_temp": (0.5, 22.5),

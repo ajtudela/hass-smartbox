@@ -17,16 +17,11 @@ from homeassistant.components.select import DOMAIN as SELECT_DOMAIN
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.exceptions import (
-    ConfigEntryAuthFailed,
-    ConfigEntryError,
-    ConfigEntryNotReady,
-)
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
     issue_registry as ir,
-    translation,
 )
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -36,7 +31,7 @@ from smartbox.protocol import (
     TransportUnavailableError,
     TransportUnsupportedError,
 )
-from smartbox.protocol.auth import TokenBundle
+from smartbox.protocol.auth import TokenBundle, TokenManager
 
 import custom_components.smartbox as smartbox_init
 from custom_components.smartbox import (
@@ -149,57 +144,9 @@ async def test_update_listener_reloads_when_start_is_reselected(hass, config_ent
         mock_reload.assert_called_once_with("entry_1")
 
 
-# --- setup mapping (probe + identity discovery outcomes) ---
+# --- setup mapping (identity discovery outcomes) ---
 
 
-async def _setup_with_probe(hass, config_entry, probe):
-    """Run async_setup_entry with the capability probe scripted."""
-    with (
-        patch(
-            "custom_components.smartbox.check_ws_user_support",
-            new=probe,
-        ),
-    ):
-        return await async_setup_entry(hass, config_entry)
-
-
-@pytest.mark.asyncio
-async def test_setup_entry_probe_unsupported_raises_config_entry_error(
-    hass, mock_smartbox, config_entry
-):
-    with pytest.raises(ConfigEntryError) as exc_info:
-        await _setup_with_probe(
-            hass,
-            config_entry,
-            AsyncMock(side_effect=TransportUnsupportedError("404")),
-        )
-    assert exc_info.value.translation_key == "ws_user_unsupported"
-    # the rendered message carries the status text, no literal {error}
-    hass.config.components.add(DOMAIN)  # the loader needs the component
-    await translation.async_load_integrations(hass, {DOMAIN})
-    message = translation.async_get_exception_message(
-        DOMAIN,
-        exc_info.value.translation_key,
-        exc_info.value.translation_placeholders,
-    )
-    assert "404" in message
-    assert "{error}" not in message
-    assert config_entry.state is ConfigEntryState.NOT_LOADED
-
-
-@pytest.mark.asyncio
-async def test_setup_entry_probe_transient_raises_not_ready(
-    hass, mock_smartbox, config_entry
-):
-    with pytest.raises(ConfigEntryNotReady):
-        await _setup_with_probe(
-            hass,
-            config_entry,
-            AsyncMock(side_effect=TransportUnavailableError("timeout")),
-        )
-
-
-@pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_setup_entry_token_auth_error_raises_auth_failed(
     hass, mock_smartbox, config_entry
@@ -241,14 +188,15 @@ async def test_setup_entry_wiring_full_stack(hass, mock_smartbox, config_entry):
 
     runtime = config_entry.runtime_data
     assert runtime is not None
-    engine = runtime.engine
+    engine = runtime.session
     assert engine is not None
     # The transport is supervised (FakeTransport.run parks like the real
     # socket).
-    assert runtime.auth is runtime.client.auth
+    assert runtime.session._auth is runtime.session._client.auth
     assert engine.supervision_task is not None
     assert not engine.supervision_task.done()
     supervision_task = engine.supervision_task
+    transport = runtime.session._transport
 
     # Identity was discovered over the (mocked) client reads: two devices,
     # all nodes carrying names/versions for the registry surface.
@@ -267,7 +215,7 @@ async def test_setup_entry_wiring_full_stack(hass, mock_smartbox, config_entry):
     # stop() clears the engine's reference; the captured task is done.
     assert engine.supervision_task is None
     assert supervision_task.done()
-    assert runtime.transport.closed
+    assert transport.closed
     # HA clears entry.runtime_data once the platforms unloaded.
     assert not hasattr(config_entry, "runtime_data")
     assert config_entry.state is ConfigEntryState.NOT_LOADED
@@ -280,12 +228,13 @@ async def test_hass_stop_tears_down_transport(hass, mock_smartbox, config_entry)
     await hass.async_block_till_done()
 
     runtime = config_entry.runtime_data
-    supervision_task = runtime.engine.supervision_task
+    supervision_task = runtime.session.supervision_task
+    transport = runtime.session._transport
 
     hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
     await hass.async_block_till_done()
 
-    assert runtime.transport.closed
+    assert transport.closed
     assert supervision_task.done()
 
 
@@ -312,8 +261,8 @@ async def test_setup_failure_after_supervision_tears_the_transport_down(
 
     assert config_entry.state is ConfigEntryState.SETUP_ERROR
     runtime = config_entry.runtime_data
-    assert runtime.transport.closed
-    assert runtime.engine.supervision_task is None
+    assert runtime.session.closed
+    assert runtime.session.supervision_task is None
 
 
 class _FlappingTransport(FakeTransport):
@@ -351,7 +300,7 @@ async def test_midrun_unsupported_recovery_keeps_the_entry_loaded(
         return transport
 
     with (
-        patch("custom_components.smartbox.WsUserTransport", _transport_stub),
+        patch("smartbox.session.session.ws_user_transport", _transport_stub),
         patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload_,
         patch.object(
             hass.config_entries, "async_schedule_reload", AsyncMock()
@@ -366,7 +315,7 @@ async def test_midrun_unsupported_recovery_keeps_the_entry_loaded(
 
     assert transport.runs >= 2  # the monitor re-probed in place
     assert config_entry.state is ConfigEntryState.LOADED
-    assert config_entry.runtime_data.engine.supervision_task is not None
+    assert config_entry.runtime_data.session.supervision_task is not None
     assert hass.states.async_entity_ids(CLIMATE_DOMAIN)
     reload_.assert_not_called()
     schedule_.assert_not_called()
@@ -390,15 +339,16 @@ async def test_unload_completes_when_transport_close_hangs(
     await hass.async_block_till_done()
 
     runtime = config_entry.runtime_data
-    engine = runtime.engine
+    engine = runtime.session
     supervision_task = engine.supervision_task
+    transport = runtime.session._transport
 
     hang = asyncio.Event()
 
     async def hanging_close():
         await hang.wait()
 
-    with patch.object(runtime.transport, "close", side_effect=hanging_close):
+    with patch.object(transport, "close", side_effect=hanging_close):
         # the unload itself is bounded (this would hang forever otherwise)
         assert await asyncio.wait_for(
             hass.config_entries.async_unload(config_entry.entry_id),
@@ -410,7 +360,8 @@ async def test_unload_completes_when_transport_close_hangs(
     assert engine.supervision_task is None
     assert supervision_task.done()
     # the transport was NEVER really closed - the timeout path was taken
-    assert not runtime.transport.closed
+    assert not transport.closed
+    assert runtime.session.closed
     # HA clears entry.runtime_data once the platforms unloaded.
     assert not hasattr(config_entry, "runtime_data")
     assert config_entry.state is ConfigEntryState.NOT_LOADED
@@ -418,20 +369,47 @@ async def test_unload_completes_when_transport_close_hangs(
 
 @pytest.mark.asyncio
 async def test_teardown_closes_the_store_when_engine_stop_fails():
-    """A failed stop must not leave the token store accepting writes."""
+    """Teardown detaches watchers/fan-out first and closes the token store on error."""
+    order: list[str] = []
+
+    async def fail_close(**_kwargs):
+        order.append("session")
+        msg = "boom"
+        raise RuntimeError(msg)
+
     runtime = SimpleNamespace(
-        membership=SimpleNamespace(close=Mock()),
-        late_pid=SimpleNamespace(close=Mock()),
-        engine=SimpleNamespace(stop=AsyncMock(side_effect=RuntimeError("boom"))),
-        transport=SimpleNamespace(close=AsyncMock()),
-        token_store=SimpleNamespace(close=Mock()),
+        fanout=SimpleNamespace(close=Mock(side_effect=lambda: order.append("fanout"))),
+        membership=SimpleNamespace(
+            close=Mock(side_effect=lambda: order.append("membership"))
+        ),
+        late_pid=SimpleNamespace(
+            close=Mock(side_effect=lambda: order.append("late_pid"))
+        ),
+        session=SimpleNamespace(close=AsyncMock(side_effect=fail_close)),
+        token_store=SimpleNamespace(
+            close=Mock(side_effect=lambda: order.append("token_store"))
+        ),
     )
 
     with pytest.raises(RuntimeError):
         await smartbox_init._async_teardown_runtime(runtime)
 
-    runtime.transport.close.assert_awaited_once()
-    runtime.token_store.close.assert_called_once()
+    assert order == ["fanout", "membership", "late_pid", "session", "token_store"]
+
+
+@pytest.mark.asyncio
+async def test_ha_stop_teardown_allows_subsequent_entity_unload(
+    hass, mock_smartbox, config_entry
+):
+    """Firing HA stop closes the fan-out before entities detach cleanly on unload."""
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
 
 
 # --- box device creation + per-node registry re-home ---
@@ -594,6 +572,7 @@ async def test_integer_lock_switch_is_pruned(hass, config_entry):
                 version={"fw_version": "1.8.0"},
                 setup={},
                 status={"locked": 0},
+                capabilities=SimpleNamespace(lock=SimpleNamespace(kind="int")),
             )
         ]
     )
@@ -913,7 +892,7 @@ async def test_async_setup_skips_the_card_when_the_asset_is_missing(
 
 # The mock_smartbox fixture stubs TokenManager.get_token; these tests
 # need the real one, so they patch the class attribute back.
-_REAL_GET_TOKEN = smartbox_init.TokenManager.get_token
+_REAL_GET_TOKEN = TokenManager.get_token
 
 
 def _token_store(hass, entry):
@@ -925,23 +904,19 @@ async def test_setup_restores_the_stored_token(hass, mock_smartbox, config_entry
     """A bundle from the previous process is used without a password grant."""
     stored = stored_token_bundle()
     await _token_store(hass, config_entry).async_save(stored)
-    probe = AsyncMock()
 
     with (
-        patch.object(smartbox_init.TokenManager, "get_token", _REAL_GET_TOKEN),
+        patch.object(TokenManager, "get_token", _REAL_GET_TOKEN),
         patch.object(
-            smartbox_init.TokenManager,
+            TokenManager,
             "_grant_with_retry",
             AsyncMock(side_effect=AssertionError("a grant ran")),
         ) as grant,
-        patch("custom_components.smartbox.check_ws_user_support", probe),
     ):
         assert await hass.config_entries.async_setup(config_entry.entry_id)
 
     grant.assert_not_awaited()
-    probe.assert_awaited_once()
-    assert probe.await_args.args[0] == "stored-access"
-    assert config_entry.runtime_data.token_origin == "restored"
+    assert config_entry.runtime_data.session.token_origin == "restored"
 
 
 @pytest.mark.asyncio
@@ -954,9 +929,9 @@ async def test_setup_persists_the_granted_bundle(hass, mock_smartbox, config_ent
     )
 
     with (
-        patch.object(smartbox_init.TokenManager, "get_token", _REAL_GET_TOKEN),
+        patch.object(TokenManager, "get_token", _REAL_GET_TOKEN),
         patch.object(
-            smartbox_init.TokenManager,
+            TokenManager,
             "_grant_with_retry",
             AsyncMock(return_value=granted),
         ),
@@ -966,7 +941,7 @@ async def test_setup_persists_the_granted_bundle(hass, mock_smartbox, config_ent
     loaded = await _token_store(hass, config_entry).async_load()
     assert loaded is not None
     assert loaded.refresh_token == "granted-refresh"
-    assert config_entry.runtime_data.token_origin == "granted"
+    assert config_entry.runtime_data.session.token_origin == "granted"
 
 
 @pytest.mark.asyncio
@@ -982,9 +957,9 @@ async def test_setup_persists_a_rotated_refresh_token(
     )
 
     with (
-        patch.object(smartbox_init.TokenManager, "get_token", _REAL_GET_TOKEN),
+        patch.object(TokenManager, "get_token", _REAL_GET_TOKEN),
         patch.object(
-            smartbox_init.TokenManager,
+            TokenManager,
             "_grant_with_retry",
             AsyncMock(return_value=rotated),
         ) as grant,
@@ -995,7 +970,7 @@ async def test_setup_persists_a_rotated_refresh_token(
     loaded = await _token_store(hass, config_entry).async_load()
     assert loaded is not None
     assert loaded.refresh_token == "rotated-refresh"
-    assert config_entry.runtime_data.token_origin == "restored"
+    assert config_entry.runtime_data.session.token_origin == "restored"
 
 
 @pytest.mark.asyncio
@@ -1009,36 +984,6 @@ async def test_reload_keeps_the_stored_token(hass, mock_smartbox, config_entry):
     loaded = await _token_store(hass, config_entry).async_load()
     assert loaded is not None
     assert loaded.refresh_token == "stored-refresh"
-
-
-@pytest.mark.asyncio
-async def test_rejected_restored_token_is_replaced_before_judging_the_endpoint(
-    hass, mock_smartbox, config_entry
-):
-    """A stale stored token must not be read as an unsupported ws endpoint."""
-    await _token_store(hass, config_entry).async_save(stored_token_bundle())
-    fresh = TokenBundle(
-        access_token="fresh-access",
-        refresh_token="fresh-refresh",
-        expires_at=datetime.now(UTC) + timedelta(hours=4),
-    )
-    probe = AsyncMock(side_effect=[TransportUnsupportedError("401"), None])
-
-    with (
-        patch.object(smartbox_init.TokenManager, "get_token", _REAL_GET_TOKEN),
-        patch.object(
-            smartbox_init.TokenManager,
-            "_grant_with_retry",
-            AsyncMock(return_value=fresh),
-        ),
-        patch("custom_components.smartbox.check_ws_user_support", probe),
-    ):
-        assert await hass.config_entries.async_setup(config_entry.entry_id)
-
-    assert probe.await_count == 2
-    assert probe.await_args_list[0].args[0] == "stored-access"
-    assert probe.await_args_list[1].args[0] == "fresh-access"
-    assert config_entry.runtime_data.token_origin == "restored"
 
 
 @pytest.mark.asyncio
@@ -1108,38 +1053,16 @@ async def test_rejected_seed_reports_a_fresh_session(hass, mock_smartbox, config
     fresh = stored_token_bundle()
 
     with (
-        patch.object(smartbox_init.TokenManager, "get_token", _REAL_GET_TOKEN),
+        patch.object(TokenManager, "get_token", _REAL_GET_TOKEN),
         patch.object(
-            smartbox_init.TokenManager,
+            TokenManager,
             "_grant_with_retry",
             AsyncMock(return_value=fresh),
         ),
     ):
         assert await hass.config_entries.async_setup(config_entry.entry_id)
 
-    assert config_entry.runtime_data.token_origin == "granted"
-
-
-@pytest.mark.asyncio
-async def test_transient_probe_failure_is_not_retried_with_a_fresh_grant(
-    hass, mock_smartbox, config_entry
-):
-    """Only a deterministic rejection of a restored token earns the retry."""
-    await _token_store(hass, config_entry).async_save(stored_token_bundle())
-    probe = AsyncMock(side_effect=TransportUnavailableError("down"))
-
-    with (
-        patch.object(smartbox_init.TokenManager, "get_token", _REAL_GET_TOKEN),
-        patch.object(
-            smartbox_init.TokenManager,
-            "_grant_with_retry",
-            AsyncMock(side_effect=AssertionError("a grant ran")),
-        ) as grant,
-        patch("custom_components.smartbox.check_ws_user_support", probe),
-    ):
-        assert not await hass.config_entries.async_setup(config_entry.entry_id)
-
-    grant.assert_not_awaited()
+    assert config_entry.runtime_data.session.token_origin == "granted"
 
 
 async def test_late_pid_reloads_once(hass, config_entry):
@@ -1159,69 +1082,69 @@ async def test_late_pid_reloads_once(hass, config_entry):
         version={"pid": None},
         supported_wire_type=True,
     )
-    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), engine=Engine())
+    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), session=Engine())
     entry = SimpleNamespace(entry_id="entry1", state=ConfigEntryState.LOADED)
     with patch.object(hass.config_entries, "async_schedule_reload") as reload:
-        LatePidWatcher(hass, entry, runtime.identity, runtime.engine).async_start()
+        LatePidWatcher(hass, entry, runtime.identity, runtime.session).async_start()
         change = NodeChange(
             dev_id="dev1",
             node_key="htr/2",
             kind="version",
             node=NodeState(version={"pid": "04020000"}),
         )
-        await runtime.engine.callback(change)
+        await runtime.session.callback(change)
         reload.assert_called_once_with("entry1")
-        await runtime.engine.callback(change)
+        await runtime.session.callback(change)
         reload.assert_called_once_with("entry1")
 
         # A fresh watcher after the reload still sees a missing discovery PID:
         # the cross-reload marker must prevent a second reload.
         node.version = {"pid": None}
         reload_world = SimpleNamespace(
-            identity=SimpleNamespace(nodes=[node]), engine=Engine()
+            identity=SimpleNamespace(nodes=[node]), session=Engine()
         )
         LatePidWatcher(
-            hass, entry, reload_world.identity, reload_world.engine
+            hass, entry, reload_world.identity, reload_world.session
         ).async_start()
         reload.reset_mock()
-        await reload_world.engine.callback(change)
+        await reload_world.session.callback(change)
         reload.assert_not_called()
 
         # A present discovery PID, a status change or an unknown node is not
         # a late-identity event.
         node.version = {"pid": "04020000"}
         runtime2 = SimpleNamespace(
-            identity=SimpleNamespace(nodes=[node]), engine=Engine()
+            identity=SimpleNamespace(nodes=[node]), session=Engine()
         )
-        LatePidWatcher(hass, entry, runtime2.identity, runtime2.engine).async_start()
+        LatePidWatcher(hass, entry, runtime2.identity, runtime2.session).async_start()
         reload.reset_mock()
-        await runtime2.engine.callback(change)
+        await runtime2.session.callback(change)
         status = NodeChange(
             dev_id="dev1",
             node_key="htr/2",
             kind="status",
             node=NodeState(version={"pid": "04020000"}),
         )
-        await runtime2.engine.callback(status)
+        await runtime2.session.callback(status)
         unknown = NodeChange(
             dev_id="dev1",
             node_key="htr/9",
             kind="version",
             node=NodeState(version={"pid": "04020000"}),
         )
-        await runtime2.engine.callback(unknown)
+        await runtime2.session.callback(unknown)
 
         # An unloaded entry and invalid/unreviewed PIDs are ignored.
         node.version = {"pid": None}
         runtime3 = SimpleNamespace(
-            identity=SimpleNamespace(nodes=[node]), engine=Engine()
+            identity=SimpleNamespace(nodes=[node]), session=Engine()
         )
         entry.state = ConfigEntryState.UNLOAD_IN_PROGRESS
-        watcher3 = LatePidWatcher(hass, entry, runtime3.identity, runtime3.engine)
+        watcher3 = LatePidWatcher(hass, entry, runtime3.identity, runtime3.session)
         watcher3.async_start()
         reload.reset_mock()
         for pid in ("", "zz", 123):
-            await runtime3.engine.callback(
+            await runtime3.session.callback(
                 NodeChange(
                     dev_id="dev1",
                     node_key="htr/2",
@@ -1284,11 +1207,11 @@ async def test_late_pid_defers_until_the_entry_is_loaded(hass):
         supported_wire_type=True,
     )
     entry = SimpleNamespace(entry_id="entry4", state=ConfigEntryState.SETUP_IN_PROGRESS)
-    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), engine=Engine())
-    watcher = LatePidWatcher(hass, entry, runtime.identity, runtime.engine)
+    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), session=Engine())
+    watcher = LatePidWatcher(hass, entry, runtime.identity, runtime.session)
     with patch.object(hass.config_entries, "async_schedule_reload") as reload:
         watcher.async_start()
-        await runtime.engine.callback(
+        await runtime.session.callback(
             NodeChange(
                 dev_id="dev1",
                 node_key="htr/2",
@@ -1321,11 +1244,11 @@ async def test_late_pid_abandons_a_deferred_marker_on_terminal_state(hass):
         supported_wire_type=True,
     )
     entry = SimpleNamespace(entry_id="entry5", state=ConfigEntryState.SETUP_RETRY)
-    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), engine=Engine())
-    watcher = LatePidWatcher(hass, entry, runtime.identity, runtime.engine)
+    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), session=Engine())
+    watcher = LatePidWatcher(hass, entry, runtime.identity, runtime.session)
     with patch.object(hass.config_entries, "async_schedule_reload") as reload:
         watcher.async_start()
-        await runtime.engine.callback(
+        await runtime.session.callback(
             NodeChange(
                 dev_id="dev1",
                 node_key="htr/2",
@@ -1359,11 +1282,11 @@ async def test_late_pid_close_discards_the_deferred_marker(hass):
         supported_wire_type=True,
     )
     entry = SimpleNamespace(entry_id="entry6", state=ConfigEntryState.SETUP_IN_PROGRESS)
-    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), engine=Engine())
-    watcher = LatePidWatcher(hass, entry, runtime.identity, runtime.engine)
+    runtime = SimpleNamespace(identity=SimpleNamespace(nodes=[node]), session=Engine())
+    watcher = LatePidWatcher(hass, entry, runtime.identity, runtime.session)
     with patch.object(hass.config_entries, "async_schedule_reload") as reload:
         watcher.async_start()
-        await runtime.engine.callback(
+        await runtime.session.callback(
             NodeChange(
                 dev_id="dev1",
                 node_key="htr/2",

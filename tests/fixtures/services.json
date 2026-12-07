@@ -12,8 +12,8 @@
         "selector": {
           "number": {
             "max": 1440,
-            "min": 1,
-            "step": 1,
+            "min": 60,
+            "step": 60,
             "unit_of_measurement": "min"
           }
         }

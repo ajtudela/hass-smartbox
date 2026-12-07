@@ -51,7 +51,7 @@ For how the code is structured — the layer rules, the repository map and the t
 
 ```
 uv sync --all-extras --dev
-# The integration pins smartbox==3.3.0rc2; install the sibling checkout over
+# The integration pins smartbox==3.3.0rc3; install the sibling checkout over
 # the PyPI copy only when developing against local library changes.
 tools/dev_install_library.sh
 .venv/bin/python -m pytest -q
@@ -83,11 +83,15 @@ Device facts have one home in `smartbox.device`:
 - product code, family, actuation, surface and flags: `codes.py`
 - limits, bounds and profile resolution: `profile.py`
 - control-mode catalogues and wire indexes: `control_modes.py`
-- lock and boost policy: `modes.py`
+- lock and boost policy: `modes.py`, with the activation frame in `boost.py`
 - storage intents and writes: `storage.py`
-- setting gates and option sets: `settings.py`
+- setting gates, option sets and the aggregate surface: `settings.py`,
+  `capabilities.py` and `controller.py`
+- target temperature and htr_mod setpoint policy: `setpoint.py`
+- programme/RTC/boost-end rules: `schedule.py`
+- sentinel decoding and boost/runback defaults: `view.py`
 
-Update the reviewed expectation in `tests/test_product_code_parity.py` and mirror the row in `smartbox/tests/fixtures/product_codes.json`; the parity test compares the two. Run the library tests, then the integration parity, attribute, registry and diagnostics tests. For a deliberate surface change, regenerate the JSON goldens with `UPDATE_SNAPSHOTS=1 pytest <test>` and review the diff; the attribute matrix is a literal dictionary in `tests/test_entity_surface_matrix.py`. Update `docs/api-contract.md` with the decoded class and offset, then `docs/profile-audit.md` and, when the difference is deliberate, `docs/vendor-deviations.md`. Re-run the `docs/api-ws-user.md` checklist item 13 when the vendor app adds a class or enum member.
+Update the reviewed expectation in `tests/test_product_code_parity.py` and mirror the row in `smartbox/tests/fixtures/product_codes.json`; the parity test compares the two. Run `uv run python tools/capture_device_corpus.py` and review the corpus diff as a deliberate behaviour change, then run the library tests, followed by the integration attribute, registry and diagnostics tests. For a deliberate surface change, regenerate the JSON goldens with `UPDATE_SNAPSHOTS=1 pytest <test>` and review the diff; the attribute matrix is a literal dictionary in `tests/test_entity_surface_matrix.py`. Update `docs/api-contract.md` with the decoded class and offset, then `docs/profile-audit.md` and, when the difference is deliberate, `docs/vendor-deviations.md`. Re-run the `docs/api-ws-user.md` checklist item 13 when the vendor app adds a class or enum member.
 
 ### Writing tests
 
@@ -96,7 +100,7 @@ Update the reviewed expectation in `tests/test_product_code_parity.py` and mirro
 - Consumption fixtures use hour-aligned timestamps: the recorder rejects a statistics row off the hour grid and aborts the whole import.
 - Home Assistant's service targeting silently drops Unavailable entities, so a test of a write to an unavailable node calls the entity method directly.
 - The scale-sensitive platform modules (`sensor`, `climate`, `number`, `switch`) run parametrized over °C/°F through the `units` fixture. A module whose behavior is unit-agnostic overrides `units` to run once in Celsius. `conftest.py` converts the DELTAS (`away_offset`, `eco_offset`) by 9/5 and the absolute temperatures normally. `max_stemp_limit` stays Celsius because that is the wire field's scale regardless of the node's unit.
-- Time-dependent tests patch `custom_components.smartbox.mapping.dt_util.utcnow` and assert timezone-independently.
+- Time-dependent tests patch `custom_components.smartbox.mapping.dt_util.now` and assert timezone-independently.
 - The availability tests use real sleeps with tight windows; treat them as the first suspects if the suite ever flakes intermittently.
 - The conftest shortens the membership removal grace, the removal retries and the refresh-retry backoff to zero, so those tasks settle inside `async_block_till_done`. A test that needs the production window patches `membership._REMOVAL_GRACE_SECONDS` back and cancels the pending task (pause, close or unload) before it blocks on the task.
 

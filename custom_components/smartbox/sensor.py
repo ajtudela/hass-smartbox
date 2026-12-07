@@ -1,6 +1,6 @@
 """Support for Smartbox sensor entities.
 
-Entities read state through the adapter's accessors over ``runtime.engine``
+Entities read state through the adapter's accessors over ``runtime.session``
 and update via the shared ``EngineChangeFanOut``. Two poll instead, because
 their reads are on-demand REST calls rather than pushed frames: the PMO power
 sensor (``get_node_power``) and the box RTC clock-drift sensor
@@ -13,6 +13,7 @@ client's ``get_node_samples``.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 import logging
@@ -51,21 +52,26 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
 )
 from homeassistant.util import dt as dt_util
-from smartbox.device.profile import (
-    controller_health_fields,
-    controller_limits,
-    has_no_probes,
-    is_htr_mod_controller,
+from smartbox.device import (
+    charge_level,
+    charging_days,
+    charging_slot,
+    next_thermostat_change,
+    power_reading,
+    profile_from_wire,
+    supports_duty_cycle,
+    thermostat_temperature_at,
 )
-from smartbox.device.storage import (
-    is_elnur_stepped_storage,
-    is_helki_storage,
-    is_water_storage,
-)
+from smartbox.device.profile import controller_health_fields, controller_limits
 from smartbox.protocol import timing
 from smartbox.protocol.client import NodeRef
 from smartbox.protocol.errors import SmartboxError
-from smartbox.protocol.values import is_lost, normalize_prog, parse_number_or_none
+from smartbox.protocol.values import (
+    is_lost,
+    normalize_prog,
+    parse_number_or_none,
+    sample_counter as sample_counter_value,
+)
 
 from .adapter import (
     EngineChangeFanOut,
@@ -84,8 +90,8 @@ from .const import (
 from .entity_builder import EntityBuilder
 from .identity import (
     charging_schedule_available,
-    is_htr_mod_node,
     power_level_limit_available,
+    temperature_offset_available,
 )
 from .mapping import (
     ProgDict,
@@ -99,6 +105,7 @@ from .mapping import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from homeassistant.components.recorder.core import Recorder
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity import Entity
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -111,8 +118,6 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 HOURLY_SLOTS = 24
 HALF_HOURLY_SLOTS = 48
-# Device profile labels (selected_temp) to the sensor's programme labels.
-_DEVICE_PROFILE_LABELS = {"comfort": "comfort", "eco": "eco", "ice": "frost"}
 
 _MINUTES_PER_DAY = 24 * 60
 
@@ -135,23 +140,8 @@ _IMPORT_RETRY_MAX_SECONDS = 6 * 60 * 60.0
 
 
 def _sample_counter(row: Mapping[str, Any]) -> float | None:
-    """Return a row's cumulative counter, from either wire shape.
-
-    A heater row carries the scalar ``counter``; an accumulator row carries
-    ``counters``, and the vendor app reads its first entry as the total
-    consumption (``TOTAL_CONSUMPTION``) and the second as the E2/solar counter,
-    ignoring the rest. The scalar field is the fallback when the list is absent
-    or empty. Raw counters are Wh, the unit this sensor reports.
-    """
-    counters = row.get("counters")
-    if isinstance(counters, list) and counters:
-        value = parse_number_or_none(counters[0])
-        if value is not None:
-            return value
-    # The app falls back to the scalar field when the list is empty; an
-    # unparsable first entry falls back the same way here instead of dropping
-    # a row that still carries a usable counter.
-    return parse_number_or_none(row.get("counter"))
+    """Return a row's cumulative Wh counter."""
+    return sample_counter_value(row)
 
 
 def _usable_sample_rows(rows: object, entity_id: str | None) -> list[dict[str, float]]:
@@ -284,24 +274,22 @@ def _build_node_sensors(
                 True,
             )
         )
-    # Duty Cycle: only 'htr' nodes report it.
-    if node.node_type == SmartboxNodeType.HTR:
+    # Duty Cycle: only the plain htr controller reports it.
+    if supports_duty_cycle(node.node_type):
         groups.append(([DutyCycleSensor(node, entry, runtime, fanout)], False))
     groups.extend(_diagnostic_telemetry_groups(node, entry, runtime, fanout))
     if node.heater_node and node.node_type == SmartboxNodeType.ACM:
         groups.extend(_storage_sensor_groups(node, entry, runtime, fanout))
     if node.heater_surface and node.boost_available:
         groups.append(([BoostEndTimeSensor(node, entry, runtime, fanout)], False))
-    if node.heater_surface and not (
-        (node.node_type == SmartboxNodeType.ACM and is_water_storage(node.pid))
-        or (node.node_type == SmartboxNodeType.THM and has_no_probes(node.setup))
+    if node.heater_surface and node.capabilities.profile.programme_kind in (
+        "profiles",
+        "htr_mod",
     ):
-        # Publish the entities the (domain-global) service acts on. A thm
-        # programme is a per-day list of {m, t} temperature objects and its
-        # write is {prog, units}; the heater int-slot shape does not apply.
-        # Water storage uses ON/OFF_AUTO profiles and the NO_PROBES Tevolve
-        # thermostat uses [OFF, ON], neither of which the heater profile
-        # catalogue can render, so neither gets a generic heater schedule.
+        # Publish the entities the (domain-global) service acts on. The
+        # library's programme kind says whether the heater int-slot shape
+        # applies; thermostat thresholds and ON/OFF_AUTO storage use their
+        # own surfaces.
         schedule = ScheduleSensor(node, entry, runtime, fanout)
         runtime.services.schedule.append(schedule)
         groups.append(([schedule], False))
@@ -325,6 +313,8 @@ def _storage_sensor_groups(
     groups.append(([target], False))
     if power_level_limit_available(node):
         groups.append(([PowerLevelLimitSensor(node, entry, runtime, fanout)], False))
+    if temperature_offset_available(node):
+        groups.append(([TemperatureOffsetSensor(node, entry, runtime, fanout)], False))
     return groups
 
 
@@ -455,7 +445,7 @@ class PowerSensor(SmartboxNodeSensorEntity):
         """Get the latest data."""
         if self._node.node_type == SmartboxNodeType.PMO:
             try:
-                self._pmo_power = await self._runtime.client.get_node_power(
+                self._pmo_power = await self._runtime.session.node_power(
                     self._dev_id,
                     NodeRef(self._node.node_type, str(self._node.addr)),
                 )
@@ -490,30 +480,9 @@ class PowerSensor(SmartboxNodeSensorEntity):
             return None
         return self._node_power(status)
 
-    def _node_power(self, status: dict[str, Any]) -> float | None:
+    def _node_power(self, _status: dict[str, Any]) -> float | None:
         """Return the controller-specific power reading."""
-        state = self._node_state()
-        model_code = self._node.get_model_code(
-            state.version if state is not None else None
-        )
-        if is_htr_mod_node(self._node, model_code):
-            # HaverlandHtrModController.getPower() uses the configured rated
-            # power while active/heating, not status.power.
-            if status.get("active") or status.get("heating"):
-                setup = state.setup if state is not None else self._node.setup
-                return parse_number_or_none(setup.get("power"))
-            return 0
-        if self._node.node_type == SmartboxNodeType.ACM:
-            # StorageHeaterController.getPower() reports status.power even
-            # while not charging (fan/resistor load).
-            return parse_number_or_none(status.get("power")) if "power" in status else 0
-        # ElectricHeaterController.getPower() requires a synced, active body.
-        if status.get("sync_status") == "ok" and status.get("active") is True:
-            if "power" not in status:
-                # The app reads a missing field as zero while active.
-                return 0
-            return parse_number_or_none(status.get("power"))
-        return 0
+        return power_reading(self._facts)
 
 
 class DutyCycleSensor(SmartboxNodeSensorEntity):
@@ -683,7 +652,7 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         statistics job (or the entity add) for the life of the runtime.
         """
         ref = NodeRef(self._node.node_type, str(self._node.addr))
-        rows = await self._runtime.client.get_node_samples(
+        rows = await self._runtime.session.node_samples(
             self._dev_id, ref, start_time, end_time
         )
         return _usable_sample_rows(rows, self.entity_id)
@@ -778,7 +747,11 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
                     adjustment_unit=self.native_unit_of_measurement,
                 )
 
-    async def update_statistics(self, *args: object, **kwargs: object) -> None:  # noqa: ARG002
+    async def update_statistics(  # noqa: C901 - one statistics job
+        self,
+        *args: object,  # noqa: ARG002
+        **kwargs: object,  # noqa: ARG002
+    ) -> None:
         """Update statistics from samples."""
         history_status = HistoryConsumptionStatus(
             self._entry.options.get(
@@ -789,7 +762,8 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         first_import = history_status == HistoryConsumptionStatus.START and (
             history.pending(self._node.node_id)
         )
-        if not self._recorder_available():
+        recorder = self._recorder()
+        if recorder is None:
             # Recorder is optional in Home Assistant. Importing would raise
             # KeyError out of the interval job, and a first import would
             # re-read three years on every tick. Defer it like a failed read;
@@ -818,17 +792,33 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
 
         statistics = self._statistics_rows(samples_data)
         if statistics:
+            # Let the recorder drain its startup compile before queuing the
+            # import. Both paths write hourly rows; if the compile is still
+            # in the queue for the same not-yet-compiled hour, the later insert
+            # hits the statistics primary key. A busy/unloading recorder must
+            # not pin the entity job: defer this tick and retry later.
+            if not await self._drain_recorder(recorder):
+                return
             self._import_statistics(statistics)
         if first_import and history.complete(self._node.node_id):
             self._flip_history_option()
 
-    def _recorder_available(self) -> bool:
-        """Whether the recorder is loaded (statistics imports need it)."""
+    async def _drain_recorder(self, recorder: Recorder) -> bool:
+        """Wait for the recorder queue briefly; False means retry next tick."""
         try:
-            get_instance(self.hass)
-        except KeyError:
+            async with asyncio.timeout(30):
+                await recorder.async_block_till_done()
+        except TimeoutError:
+            self._defer_first_import("recorder did not drain")
             return False
         return True
+
+    def _recorder(self) -> Recorder | None:
+        """Return the recorder instance, or None when recorder is disabled."""
+        try:
+            return get_instance(self.hass)
+        except KeyError:
+            return None
 
     def _defer_first_import(self, error: str) -> None:
         """Back off the next first-setup read (shared by failure paths).
@@ -985,18 +975,7 @@ class ChargeLevelSensor(SmartboxNodeSensorEntity):
         if self._lost or not status:
             # lost/absent body: unknown, never a stale 0 (climate-round rule)
             return None
-        # Charge level is 'current_charge_per' on the Helki storage
-        # controllers (1C/2E), 'charge_level' on the rest.
-        if is_helki_storage(self._live_pid):
-            value = parse_number_or_none(status.get("current_charge_per"))
-            return int(value) if value is not None else None
-        if is_elnur_stepped_storage(self._live_pid):
-            # Elnur's storage controller reports charge_level in 0..5 steps
-            # and multiplies by 20 (docs/api-contract.md §3.4).
-            level = parse_number_or_none(status.get("charge_level"))
-            return int(level * 20) if level is not None else None
-        value = parse_number_or_none(status.get("charge_level"))
-        return int(value) if value is not None else None
+        return charge_level(status, self._live_pid)
 
 
 class TargetChargeSensor(SmartboxNodeSensorEntity):
@@ -1039,7 +1018,7 @@ class TargetChargeSensor(SmartboxNodeSensorEntity):
     ) -> None:
         """Write the storage charging configuration."""
         ref = NodeRef(self._node.node_type, str(self._node.addr))
-        await self._runtime.engine.set_charging_conf(
+        await self._runtime.session.writes.set_charging_conf(
             self._dev_id,
             ref,
             active_days=active_days,
@@ -1050,8 +1029,7 @@ class TargetChargeSensor(SmartboxNodeSensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return the charging schedule slots and days."""
-        state = self._node_state()
-        conf = (state.setup if state is not None else {}).get("charging_conf")
+        conf = self._setup.get("charging_conf")
         if not isinstance(conf, dict):
             return {}
         attributes: dict[str, Any] = {}
@@ -1063,6 +1041,36 @@ class TargetChargeSensor(SmartboxNodeSensorEntity):
         if days is not None:
             attributes["charging_days"] = days
         return attributes
+
+
+class TemperatureOffsetSensor(SmartboxNodeSensorEntity):
+    """The Elnur E2 setup temperature offset.
+
+    A delta, not an absolute reading, so it carries no temperature device
+    class (which would make HA convert it for Fahrenheit users). Live Elnur
+    20/25 setup serves it as a numeric string.
+    """
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:thermometer-plus"
+
+    def __init__(
+        self,
+        node: SmartboxNodeInfo,
+        entry: SmartboxConfigEntry,
+        runtime: SmartboxRuntime,
+        fanout: EngineChangeFanOut,
+    ) -> None:
+        """Initialize the temperature-offset sensor."""
+        super().__init__(node, entry, runtime, fanout, "temperature_offset")
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the stored setup offset, or None until it arrives."""
+        return parse_number_or_none(self._setup.get("offset"))
 
 
 class PowerLevelLimitSensor(SmartboxNodeSensorEntity):
@@ -1089,9 +1097,7 @@ class PowerLevelLimitSensor(SmartboxNodeSensorEntity):
     @property
     def native_value(self) -> int:
         """Return the stored setup value, falling back to the app's 1."""
-        state = self._node_state()
-        setup = state.setup if state is not None and state.setup else self._node.setup
-        value = parse_number_or_none(setup.get("power_level_limit"))
+        value = parse_number_or_none(self._setup.get("power_level_limit"))
         # The app's getSettingProperties default is 1 when the key is absent.
         return int(value) if value is not None else 1
 
@@ -1113,23 +1119,15 @@ def _format_charging_slot(conf: dict[str, Any], key: str) -> str | None:
     state, as the app's ``VALLEY_n_ENABLED`` and ``checkSlotInValley`` treat
     it; only non-integer or out-of-range values are malformed.
     """
-    slot = conf.get(key)
-    if not isinstance(slot, dict):
+    parsed = charging_slot(conf, key)
+    if parsed is None:
         return None
-    start = slot.get("start")
-    end = slot.get("end")
-    if (
-        not isinstance(start, int)
-        or isinstance(start, bool)
-        or not isinstance(end, int)
-        or isinstance(end, bool)
-        or not 0 <= start < _MINUTES_PER_DAY
-        or not 0 <= end <= _MINUTES_PER_DAY
-    ):
-        return None
-    if start == end:
+    if parsed.disabled:
         return "disabled"
-    return f"{_minutes_to_time(start)}-{_minutes_to_time(end % _MINUTES_PER_DAY)}"
+    return (
+        f"{_minutes_to_time(parsed.start)}-"
+        f"{_minutes_to_time(parsed.end % _MINUTES_PER_DAY)}"
+    )
 
 
 # The charging_conf.active_days array is Sunday-first: the app's DAY_0_SHORT
@@ -1140,12 +1138,10 @@ _CHARGING_DAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 
 def _format_charging_days(conf: dict[str, Any]) -> list[str] | None:
     """Return the active charging day names in the Sunday-first wire order."""
-    days = conf.get("active_days")
-    if not isinstance(days, list) or len(days) != len(_CHARGING_DAY_NAMES):
+    days = charging_days(conf)
+    if days is None:
         return None
-    return [
-        name for name, active in zip(_CHARGING_DAY_NAMES, days, strict=True) if active
-    ]
+    return [_CHARGING_DAY_NAMES[int(day)] for day in days]
 
 
 class BoostEndTimeSensor(SmartboxNodeSensorEntity):
@@ -1214,18 +1210,7 @@ class ScheduleSensor(SmartboxNodeSensorEntity):
 
     def _setup_resolution(self) -> int | None:
         """Return the setup's programme resolution, if the node carries it."""
-        state = self._node_state()
-        setup = state.setup if state is not None else self._node.setup
-        for source in (setup, setup.get("factory_options")):
-            if not isinstance(source, Mapping):
-                continue
-            for key in ("prog_resolution", "prog_resol"):
-                value = source.get(key)
-                if isinstance(value, bool):
-                    continue
-                if isinstance(value, int):
-                    return value
-        return None
+        return self._node_view.prog_resolution()
 
     @property
     def resolution_available(self) -> bool:
@@ -1264,17 +1249,11 @@ class ScheduleSensor(SmartboxNodeSensorEntity):
         the programme slot at the local time is the fallback, used by plain htr
         nodes and by statuses that lack the profile.
         """
-        if is_htr_mod_controller(self._live_pid, self._node.node_type):
+        if self._runtime_facts().is_htr_mod_controller:
             selected = self._status.get("selected_temp")
-            mapped = (
-                _DEVICE_PROFILE_LABELS.get(selected)
-                if isinstance(selected, str)
-                else None
-            )
+            mapped = profile_from_wire(selected)
             if mapped is not None and mapped in self._profiles:
                 return mapped
-            if selected == "off" and "off" in self._profiles:
-                return "off"
         prog = self._prog
         if prog is None:
             return None
@@ -1310,13 +1289,11 @@ class ScheduleSensor(SmartboxNodeSensorEntity):
 
     def _refresh_profiles(self) -> None:
         """Re-resolve the catalogue when a late version frame arrives."""
-        state = self._node_state()
-        setup = state.setup if state is not None else self._node.setup
         limits = controller_limits(
             self._node.node_type,
             self._live_pid,
             self._live_fw_version,
-            setup,
+            self._setup,
         )
         if limits.profiles != self._profiles:
             self._profiles = limits.profiles
@@ -1358,7 +1335,7 @@ class ScheduleSensor(SmartboxNodeSensorEntity):
                     )
                     raise ValueError(msg)
         ref = NodeRef(self._node.node_type, str(self._node.addr))
-        await self._runtime.engine.set_prog(self._dev_id, ref, prog)
+        await self._runtime.session.writes.set_prog(self._dev_id, ref, prog)
         self._track_next_change()
         self.async_write_ha_state()
 
@@ -1368,7 +1345,9 @@ class ScheduleSensor(SmartboxNodeSensorEntity):
             msg = f"resolution must be 0 or 1, got {resolution!r}"
             raise ValueError(msg)
         ref = NodeRef(self._node.node_type, str(self._node.addr))
-        await self._runtime.engine.set_prog_resolution(self._dev_id, ref, resolution)
+        await self._runtime.session.writes.set_prog_resolution(
+            self._dev_id, ref, resolution
+        )
         self.async_write_ha_state()
 
 
@@ -1423,7 +1402,7 @@ class ThermostatScheduleSensor(SmartboxNodeSensorEntity):
         units = self._status.get("units")
         if isinstance(units, str):
             return units
-        units = self._node.setup.get("units")
+        units = self._setup.get("units")
         return units if isinstance(units, str) else "C"
 
     @property
@@ -1432,46 +1411,8 @@ class ThermostatScheduleSensor(SmartboxNodeSensorEntity):
         return self._scheduled_temperature(dt_util.now())
 
     def _scheduled_temperature(self, now: datetime) -> float | None:
-        """Return the temperature in force at ``now``.
-
-        An API ``{m, t}`` object covers the interval ending at ``m`` with
-        temperature ``t``, so the active segment is the first whose end is
-        after the current minute. After the last end, the last temperature
-        remains in force until midnight.
-        """
-        day_key = str((now.weekday() + 1) % 7)
-        day = self._program.get(day_key)
-        if not isinstance(day, list) or not day:
-            previous = str((int(day_key) - 1) % 7)
-            day = self._program.get(previous)
-        if not isinstance(day, list):
-            return None
-        segments = sorted(
-            (seg for seg in day if isinstance(seg, Mapping)),
-            key=self._segment_end,
-        )
-        minute = now.hour * 60 + now.minute
-        for seg in segments:
-            end = self._segment_minute(seg)
-            if end is not None and end > minute:
-                return parse_number_or_none(seg.get("t"))
-        return parse_number_or_none(segments[-1].get("t")) if segments else None
-
-    @staticmethod
-    def _segment_minute(segment: Mapping[str, Any]) -> int | None:
-        """Return a segment's integral end minute, or None when malformed."""
-        value = segment.get("m")
-        if isinstance(value, bool):
-            return None
-        number = parse_number_or_none(value)
-        if number is None or not float(number).is_integer():
-            return None
-        return int(number)
-
-    @classmethod
-    def _segment_end(cls, segment: Mapping[str, Any]) -> int:
-        """Return a segment's end minute for sorting."""
-        return cls._segment_minute(segment) or 0
+        """Return the temperature in force at ``now``."""
+        return thermostat_temperature_at(self._program, now)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -1480,50 +1421,7 @@ class ThermostatScheduleSensor(SmartboxNodeSensorEntity):
 
     def _next_change(self, now: datetime) -> datetime | None:
         """Return the next boundary: a segment end or the next midnight."""
-        day_key = str((now.weekday() + 1) % 7)
-        next_key = str((int(day_key) + 1) % 7)
-        minute = now.hour * 60 + now.minute
-        tomorrow = dt_util.start_of_local_day(now + timedelta(days=1))
-        candidates: list[datetime] = []
-        current = self._program.get(day_key)
-        if isinstance(current, list):
-            for seg in sorted(
-                (seg for seg in current if isinstance(seg, Mapping)),
-                key=self._segment_end,
-            ):
-                end = self._segment_minute(seg)
-                if end is None or end <= minute:
-                    continue
-                if end == _MINUTES_PER_DAY:
-                    candidates.append(tomorrow)
-                else:
-                    candidates.append(
-                        now.replace(
-                            hour=end // 60,
-                            minute=end % 60,
-                            second=0,
-                            microsecond=0,
-                        )
-                    )
-        following = self._program.get(next_key)
-        if isinstance(following, list) and following:
-            # A new day's first segment is in force from midnight, even when
-            # its first explicit end is later.
-            candidates.append(tomorrow)
-            for seg in sorted(
-                (seg for seg in following if isinstance(seg, Mapping)),
-                key=self._segment_end,
-            ):
-                end = self._segment_minute(seg)
-                if end is None:
-                    continue
-                if end == _MINUTES_PER_DAY:
-                    candidates.append(
-                        dt_util.start_of_local_day(tomorrow + timedelta(days=1))
-                    )
-                else:
-                    candidates.append(tomorrow.replace(hour=end // 60, minute=end % 60))
-        return min(candidates) if candidates else None
+        return next_thermostat_change(self._program, now)
 
     @callback
     def _async_change(self, change: Change) -> None:
@@ -1555,7 +1453,7 @@ class ThermostatScheduleSensor(SmartboxNodeSensorEntity):
     ) -> None:
         """Write the thermostat programme."""
         ref = NodeRef(self._node.node_type, str(self._node.addr))
-        await self._runtime.engine.set_thermostat_prog(
+        await self._runtime.session.writes.set_thermostat_prog(
             self._dev_id, ref, prog, self.native_unit_of_measurement or "C"
         )
         self._track_next_change()
@@ -1623,7 +1521,7 @@ class ClockDriftSensor(SmartboxBoxAdapterEntity, SensorEntity):
     async def _async_refresh(self, _: Any = None) -> None:  # noqa: ANN401
         """Fetch the box RTC and update the entity."""
         try:
-            self._rtc = await self._runtime.client.get_rtc_time(self._dev_id)
+            self._rtc = await self._runtime.session.rtc_time(self._dev_id)
         except SmartboxError:
             # Transient API trouble: surface as unavailable instead of
             # leaving a stale-but-available entity.

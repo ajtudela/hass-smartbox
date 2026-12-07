@@ -1,22 +1,21 @@
 """The Smartbox integration.
 
-Component lifecycle. The protocol and core layers own auth, transport and
-state; this module wires them per config entry and keeps the HA-facing
+Component lifecycle. The library session owns the wire, discovery and state;
+this module wires one session per config entry and keeps the HA-facing
 behavior stable (setup/unload/reload, reauth, in-place ws_user recovery,
 diagnostics).
 
-Setup is AuthConfig -> TokenManager (via the client) -> SmartboxClient ->
-SmartboxEngine -> ws_user probe -> identity discovery -> WsUserTransport ->
-supervise -> monitor -> platforms. Entity identity comes from
-:mod:`.identity` (plain REST reads); all state reads and writes go through
-the engine. Component-level setup additionally serves the optional bundled
-programme card when its JavaScript asset ships with the integration.
+Setup is SmartboxSession.connect -> catalog -> entity view -> supervise ->
+monitor -> platforms. Entity identity comes from the catalog view in
+:mod:`.identity`; state reads go through the session's facts projections and
+every write goes through ``session.writes``. Component-level setup
+additionally serves the optional bundled programme card when its JavaScript
+asset ships with the integration.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
@@ -37,32 +36,23 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import callback
-from homeassistant.exceptions import (
-    ConfigEntryAuthFailed,
-    ConfigEntryError,
-    ConfigEntryNotReady,
-)
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
     issue_registry as ir,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from smartbox.core.engine import SUPERVISE_RUN_RESET_SECONDS, SmartboxEngine
-from smartbox.device.modes import lock_kind
+from smartbox.core import SUPERVISE_RUN_RESET_SECONDS
 from smartbox.protocol import (
     AuthConfig,
     AuthError,
-    ManagedTokenSource,
-    SmartboxClient,
     SmartboxError,
-    TokenManager,
     TransportUnsupportedError,
-    WsUserTransport,
-    check_ws_user_support,
     timing,
 )
 from smartbox.protocol.retry import backoff_delay
+from smartbox.session import SmartboxSession
 
 from .adapter import EngineChangeFanOut
 from .boost_prefs import BoostPrefs, boost_prefs_for
@@ -75,7 +65,7 @@ from .const import (
 from .devices import async_ensure_box_devices
 from .entity_builder import EntityBuilder
 from .history import HistoryImport
-from .identity import SmartboxDeviceInfo, SmartboxIdentity, async_discover_identity
+from .identity import SmartboxDeviceInfo, SmartboxIdentity
 from .membership import LatePidWatcher, MembershipWatcher, clear_node_added_issue
 from .reseller import api_base_url, reseller_from_entry_data
 from .services import ServiceTargets, async_register_services, async_unregister_services
@@ -87,7 +77,7 @@ if TYPE_CHECKING:
     from homeassistant.core import Event, HomeAssistant
     from smartbox.protocol.reseller import SmartboxReseller
 
-__version__ = "3.3.0-rc.2"
+__version__ = "3.3.0-rc.3"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -127,15 +117,11 @@ class SmartboxRuntime:
     not runtime state.
     """
 
-    engine: SmartboxEngine
-    client: SmartboxClient
-    transport: WsUserTransport
-    auth: TokenManager
+    session: SmartboxSession
     token_store: TokenStore
     boost_prefs: BoostPrefs
     # "restored" when setup resumed the stored bundle, "granted" when it
     # minted a fresh session (first run, dead storage, or a rejected restore).
-    token_origin: str
     identity: SmartboxIdentity
     fanout: EngineChangeFanOut
     membership: MembershipWatcher
@@ -260,14 +246,7 @@ def _async_prune_integer_lock_switches(
         {
             f"{node.node_id}_lock"
             for node in identity.nodes
-            if node.heater_surface
-            and lock_kind(
-                node.node_type,
-                node.pid,
-                node.version.get("fw_version"),
-                node.setup,
-            )
-            == "int"
+            if node.heater_surface and node.capabilities.lock.kind == "int"
         },
     )
 
@@ -401,6 +380,47 @@ async def _ws_user_probe_pause(failures: int) -> None:
     )
 
 
+def _record_ws_failure(
+    hass: HomeAssistant,
+    entry: SmartboxConfigEntry,
+    failures: int,
+    issue_raised: bool,
+    run_started: float,
+    exc: TransportUnsupportedError,
+) -> tuple[int, bool]:
+    """Update the re-probe streak and the repair issue for one failure."""
+    if timing.monotonic() - run_started > _WS_USER_RUN_RESET_SECONDS:
+        # A long-lived run means the endpoint served: the streak is over
+        # and the repair issue no longer applies.
+        failures = 0
+        if issue_raised:
+            issue_raised = False
+            _delete_flapping_issue(hass, entry)
+    failures += 1
+    if failures >= _WS_USER_PROBE_ISSUE_AFTER and not issue_raised:
+        issue_raised = True
+        _LOGGER.error(
+            "ws_user endpoint stopped being served (%s failed re-probes); "
+            "still re-probing with a capped backoff",
+            failures,
+        )
+        _create_flapping_issue(hass, entry, exc)
+    _LOGGER.warning(
+        "ws_user endpoint stopped being served (%s); re-probing in place",
+        exc,
+    )
+    return failures, issue_raised
+
+
+async def _pause_and_resume(session: SmartboxSession, failures: int) -> bool:
+    """Pause the capped backoff, then resume unless teardown won the race."""
+    await _ws_user_probe_pause(failures)
+    if session.closed:
+        return False
+    session.resume()
+    return True
+
+
 async def _async_monitor_supervision(
     hass: HomeAssistant,
     entry: SmartboxConfigEntry,
@@ -426,12 +446,12 @@ async def _async_monitor_supervision(
 
     Rejected credentials start the entry's reauth flow.
     """
-    engine = runtime.engine
+    session = runtime.session
     failures = 0
     issue_raised = False
     while True:
         run_started = timing.monotonic()
-        task = engine.supervision_task
+        task = session.supervision_task
         if task is None:
             return
         done, _pending = await asyncio.wait({task})
@@ -454,28 +474,11 @@ async def _async_monitor_supervision(
         if not isinstance(exc, TransportUnsupportedError):
             # The engine restarts any other exit internally; nothing to do.
             return
-        if timing.monotonic() - run_started > _WS_USER_RUN_RESET_SECONDS:
-            # A long-lived run means the endpoint served: the streak is over
-            # and the repair issue no longer applies.
-            failures = 0
-            if issue_raised:
-                issue_raised = False
-                _delete_flapping_issue(hass, entry)
-        failures += 1
-        if failures >= _WS_USER_PROBE_ISSUE_AFTER and not issue_raised:
-            issue_raised = True
-            _LOGGER.error(
-                "ws_user endpoint stopped being served (%s failed re-probes); "
-                "still re-probing with a capped backoff",
-                failures,
-            )
-            _create_flapping_issue(hass, entry, exc)
-        _LOGGER.warning(
-            "ws_user endpoint stopped being served (%s); re-probing in place",
-            exc,
+        failures, issue_raised = _record_ws_failure(
+            hass, entry, failures, issue_raised, run_started, exc
         )
-        await _ws_user_probe_pause(failures)
-        engine.supervise(runtime.transport)
+        if not await _pause_and_resume(session, failures):
+            return
 
 
 async def _async_teardown_runtime(runtime: SmartboxRuntime) -> None:
@@ -487,15 +490,12 @@ async def _async_teardown_runtime(runtime: SmartboxRuntime) -> None:
     wraps this in a task and races shutdown, which is safe: both steps are
     idempotent and bounded.
     """
+    runtime.fanout.close()
     runtime.membership.close()
     runtime.late_pid.close()
     try:
-        await runtime.engine.stop()
+        await runtime.session.close(transport_timeout=_WS_USER_TEARDOWN_TIMEOUT_SECONDS)
     finally:
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(
-                runtime.transport.close(), _WS_USER_TEARDOWN_TIMEOUT_SECONDS
-            )
         # Retire the store last: grants that completed during teardown were
         # still worth saving, later ones must not undo a credential-change clear.
         runtime.token_store.close()
@@ -504,19 +504,15 @@ async def _async_teardown_runtime(runtime: SmartboxRuntime) -> None:
 async def _async_build_runtime(
     hass: HomeAssistant, entry: SmartboxConfigEntry
 ) -> SmartboxRuntime:
-    """Wire the stack: probe ws_user support FIRST, then discover identity.
+    """Wire the stack: resume/grant, discover identity, then supervise.
 
-    AuthConfig -> TokenManager (via the client) -> SmartboxClient ->
-    SmartboxEngine (write host) -> WsUserTransport -> REST identity
-    discovery (:mod:`.identity`). The
-    capability probe runs before anything is supervised: one token (the stored
-    bundle when present, otherwise a password grant), then the one-shot
-    ``check_ws_user_support``. A restored token that the endpoint rejects is
-    replaced by a fresh grant and probed once more, since the 401/403 verdict
-    is only deterministic for a fresh grant. There is no socket_io transport,
-    so a deterministic probe rejection fails setup, while transient probe
-    trouble propagates raw and retries via ``ConfigEntryNotReady``. Protocol-layer
-    errors propagate raw for the caller to map.
+    ``SmartboxSession.connect`` owns the client, token resume/grant, REST
+    discovery into the catalog and the transport. It opens no probe socket:
+    the supervised transport's first handshake is the capability check, so the
+    backend sees the same single ``ws_user`` connection the vendor app makes.
+    Protocol-layer errors from the grant or discovery propagate raw for the
+    caller to map; a transport-level rejection surfaces through the engine's
+    terminal flags and ``_async_monitor_supervision`` after setup.
     """
     reseller = reseller_from_entry_data(entry.data)
     config = auth_config_from_entry_data(entry.data, reseller=reseller)
@@ -525,94 +521,46 @@ async def _async_build_runtime(
     stored = await token_store.async_load()
     boost_prefs = boost_prefs_for(hass, entry.entry_id)
     await boost_prefs.async_load()
-    client = SmartboxClient(
-        config,
-        session=websession,
+    # The session owns the client, token resume/grant, transport and the
+    # catalog; the adapter maps its errors to HA's setup outcomes.
+    session = await SmartboxSession.connect(
+        config=config,
+        reseller=reseller,
+        websession=websession,
         on_grant=token_store.async_save,
         initial_tokens=stored,
-    )
-    auth = client.auth
-    # Resume the previous session when a bundle survived the restart: the
-    # refresh grant keeps the server-side session, so restarts stop creating
-    # a new "login" row. Missing or unusable storage falls back to the
-    # password grant exactly as before.
-    token_bundle = await auth.get_token()
-    try:
-        await check_ws_user_support(
-            token_bundle.access_token, config.api_host, client.session
-        )
-    except TransportUnsupportedError:
-        if not auth.seed_accepted:
-            raise
-        # A 401/403 verdict is only deterministic for a fresh grant; a stored
-        # access token may have been revoked in the vendor app since.
-        _LOGGER.debug(
-            "ws_user probe rejected the restored token; retrying with a fresh grant"
-        )
-        await auth.invalidate(token_bundle.access_token)
-        token_bundle = await auth.get_token()
-        await check_ws_user_support(
-            token_bundle.access_token, config.api_host, client.session
-        )
-    # A password grant creates a vendor login row; a refresh continues the
-    # stored session. Report what actually happened, not what was on disk.
-    origin = (
-        "restored"
-        if auth.seed_accepted and auth.last_grant != "password"
-        else "granted"
-    )
-    if origin == "restored":
-        _LOGGER.debug(
-            "Resumed stored smartbox session for entry %s (expires %s)",
-            entry.entry_id,
-            token_bundle.expires_at.isoformat(),
-        )
-    else:
-        _LOGGER.debug("Minted a fresh smartbox session for entry %s", entry.entry_id)
-    identity = await async_discover_identity(client, reseller)
-    engine = SmartboxEngine(
-        client,
         unavailable_delay=SMARTBOX_UNAVAILABLE_DELAY,
         write_confirm_timeout=SMARTBOX_WRITE_CONFIRM_TIMEOUT,
     )
-    transport = WsUserTransport(
-        ManagedTokenSource(auth),
-        config.api_host,
-        session=websession,
-    )
+    origin = session.token_origin
+    if origin == "restored":
+        _LOGGER.debug("Resumed stored smartbox session for entry %s", entry.entry_id)
+    else:
+        _LOGGER.debug("Minted a fresh smartbox session for entry %s", entry.entry_id)
+    identity = SmartboxIdentity.from_catalog(session.catalog)
     services = ServiceTargets()
     entity_builder = EntityBuilder(identity, services)
     history = HistoryImport((node.node_id for node in identity.nodes), entry.options)
-    # Membership first: its NodeAdded handler runs before the entity fan-out,
+    # Membership first: its catalog handler runs before the entity fan-out,
     # so an in-place entity add sees the addition before the slot changes.
     membership = MembershipWatcher(
         hass,
         entry,
-        engine,
+        session,
         identity,
         entity_builder,
-        client,
-        (
-            identity.devices[0].reseller
-            if identity.devices
-            else reseller_from_entry_data(entry.data)
-        ),
         history,
     )
     return SmartboxRuntime(
-        engine=engine,
-        client=client,
-        transport=transport,
-        auth=auth,
+        session=session,
         token_store=token_store,
         boost_prefs=boost_prefs,
-        token_origin=origin,
         identity=identity,
         # ONE fan-out (one engine subscription) per config entry, shared
         # by every platform's entities (see adapter.py module docstring).
-        fanout=EngineChangeFanOut(engine),
+        fanout=EngineChangeFanOut(session),
         membership=membership,
-        late_pid=LatePidWatcher(hass, entry, identity, engine),
+        late_pid=LatePidWatcher(hass, entry, identity, session),
         entity_builder=entity_builder,
         services=services,
         history=history,
@@ -639,27 +587,24 @@ async def async_setup(hass: HomeAssistant, _config: dict[str, Any]) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: SmartboxConfigEntry) -> bool:
-    """Set up Smartbox from a config entry."""
+    """Set up Smartbox from a config entry.
+
+    Setup opens no socket, so the handshake verdict is post-load: the supervised
+    transport's first connection decides, and ``_async_monitor_supervision``
+    handles a deterministic rejection in place.
+    """
     try:
         runtime = await _async_build_runtime(hass, entry)
     except AuthError as ex:
         raise ConfigEntryAuthFailed from ex
-    except TransportUnsupportedError as ex:
-        # Deterministic probe rejection: there is no socket_io
-        # fallback, so the entry cannot work on this host.
-        raise ConfigEntryError(
-            translation_domain=DOMAIN,
-            translation_key="ws_user_unsupported",
-            translation_placeholders={"error": str(ex)},
-        ) from ex
     except (
         SmartboxError,
         OSError,
         aiohttp.ClientError,
     ) as ex:
         # aiohttp.ClientError: defense in depth for transport-shaped
-        # exceptions that are neither SmartboxError nor OSError (the
-        # probe maps its own; unexpected shapes must still be a retry).
+        # exceptions that are neither SmartboxError nor OSError; an
+        # unexpected shape must still be a retry.
         raise ConfigEntryNotReady from ex
 
     # Runtime lives ONLY on entry.runtime_data (single home): the recovery
@@ -672,7 +617,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SmartboxConfigEntry) -> 
     # ...and a reload is exactly what materializes nodes detected since the
     # previous setup, so the reload hint is obsolete now.
     clear_node_added_issue(hass, entry)
-    runtime.engine.supervise(runtime.transport)
+    runtime.session.resume()
     entry.async_create_background_task(
         hass,
         _async_monitor_supervision(hass, entry, runtime),

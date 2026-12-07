@@ -14,6 +14,7 @@ from custom_components.smartbox.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 from custom_components.smartbox.reseller import RESELLER_OVERRIDES
+from tests.stack import deliver_snapshot
 
 _ENTRY_DATA = {
     "api_name": "test_api_name_1",
@@ -105,7 +106,8 @@ async def test_diagnostics_engine_store(hass, mock_smartbox, config_entry):
     await hass.async_block_till_done()
 
     runtime = config_entry.runtime_data
-    await runtime.transport.deliver_snapshot(
+    await deliver_snapshot(
+        runtime,
         [
             {
                 "id": "home_1",
@@ -128,7 +130,7 @@ async def test_diagnostics_engine_store(hass, mock_smartbox, config_entry):
                     }
                 ],
             }
-        ]
+        ],
     )
     await hass.async_block_till_done()
 
@@ -166,7 +168,8 @@ async def test_diagnostics_redacts_device_identifiers(
     await hass.async_block_till_done()
 
     runtime = config_entry.runtime_data
-    await runtime.transport.deliver_snapshot(
+    await deliver_snapshot(
+        runtime,
         [
             {
                 "id": "secret_home_9",
@@ -189,7 +192,7 @@ async def test_diagnostics_redacts_device_identifiers(
                     }
                 ],
             }
-        ]
+        ],
     )
     await hass.async_block_till_done()
 
@@ -285,6 +288,7 @@ async def test_diagnostics_absent_runtime(hass, mock_smartbox, config_entry):
         "feed": None,
         "membership": None,
         "statistics_import": None,
+        "discovery": None,
     }
 
 

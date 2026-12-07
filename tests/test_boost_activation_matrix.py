@@ -12,25 +12,24 @@ from types import SimpleNamespace
 from homeassistant.exceptions import ServiceValidationError
 import pytest
 from smartbox.core.state import NodeState
+from smartbox.device.boost import BoostPlan
+from smartbox.session import DeviceEntry, NodeEntry
 
-from custom_components.smartbox.boost_activation import (
-    ActivationPlan,
-    plan_boost,
-    plan_runback,
-)
+from custom_components.smartbox.boost_activation import plan_boost, plan_runback
 from custom_components.smartbox.boost_prefs import NodeBoostPrefs
 from custom_components.smartbox.identity import SmartboxDeviceInfo, SmartboxNodeInfo
 
 RESELLER = SimpleNamespace(web_url="https://example/", name="Test")
 DEVICE = SmartboxDeviceInfo(
-    dev_id="dev",
-    name="Box",
-    model_id=None,
-    sw_version=None,
-    serial_number=None,
-    home_id="home",
-    reseller=RESELLER,
-    box_power_limit_available=True,
+    DeviceEntry(
+        dev_id="dev",
+        home_id="home",
+        name="Box",
+        model_id=None,
+        sw_version=None,
+        serial_number=None,
+        reseller=RESELLER,
+    )
 )
 
 
@@ -49,11 +48,16 @@ def _world(
     node_type: str = "htr",
 ) -> tuple[SmartboxNodeInfo, NodeState, _Prefs]:
     node = SmartboxNodeInfo(
+        entry=NodeEntry(
+            dev_id="dev",
+            node_type=node_type,
+            addr=0,
+            name="Node",
+            status=status or {"units": "C", "stemp": "20.0"},
+            setup=setup,
+            version={"pid": pid, "fw_version": "1.9"},
+        ),
         device=DEVICE,
-        node_info={"type": node_type, "addr": 0, "name": "Node"},
-        status=status or {"units": "C", "stemp": "20.0"},
-        setup=setup,
-        version={"pid": pid, "fw_version": "1.9"},
     )
     state = NodeState(
         status=dict(node.status), setup=dict(node.setup), version=dict(node.version)
@@ -67,6 +71,29 @@ FULL = {"factory_options": {"boost_config": 3}}
 TEMP = {"boost_modes_available": ["temp_and_time"]}
 FIXED = {"boost_modes_available": ["max_temp_fixed_time"]}
 BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
+RUNBACK = {"boost_modes_available": ["temp_and_time", "runback"]}
+
+
+def test_discovery_status_plans_without_engine_state() -> None:
+    node, _state, prefs = _world(
+        "01340000",
+        FULL,
+        {"units": "C", "stemp": "20.0", **TEMP},
+    )
+    assert plan_boost(node, None, prefs) == BoostPlan(
+        "temp_and_time", 21.0, 60, legacy=ENDPOINT
+    )
+
+
+def test_runback_cap_reads_discovery_setup_without_engine_state() -> None:
+    setup = {**FULL, "extra_options": {"max_runback_time": 60}}
+    node, _state, _prefs = _world(
+        "01340000",
+        setup,
+        {"units": "C", "stemp": "20.0", **RUNBACK},
+    )
+    with pytest.raises(ServiceValidationError):
+        plan_runback(node, None, _Prefs(runback_temp_c=20.0, runback_time=90))
 
 
 @pytest.mark.parametrize(
@@ -77,7 +104,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             {"factory_options": {"boost_config": 2}},
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, 21.0, 60, legacy=ENDPOINT),
+            BoostPlan(None, 21.0, 60, legacy=ENDPOINT),
             id="helki-config2-device-defaults",
         ),
         pytest.param(
@@ -85,7 +112,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             FULL,
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, 21.0, 60, legacy=LEGACY),
+            BoostPlan(None, 21.0, 60, legacy=LEGACY),
             id="triac-full-legacy-override",
         ),
         pytest.param(
@@ -93,7 +120,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             {"factory_options": {"boost_config": 1}},
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, None, None, legacy=ENDPOINT),
+            BoostPlan(None, None, None, legacy=ENDPOINT),
             id="atc-config1-fixed",
         ),
         pytest.param(
@@ -101,7 +128,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             {"factory_options": {"boost_config": 2}},
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, 21.0, 60, legacy=ENDPOINT),
+            BoostPlan(None, 21.0, 60, legacy=ENDPOINT),
             id="atc-config2-temp-time",
         ),
         pytest.param(
@@ -109,7 +136,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             {"factory_options": {"boost_config": 2}},
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, None, None, legacy=LEGACY),
+            BoostPlan(None, None, None, legacy=LEGACY),
             id="haverland-fixed-time-at-config2",
         ),
         pytest.param(
@@ -117,7 +144,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             FULL,
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan("max_temp_fixed_time", None, None, legacy=ENDPOINT),
+            BoostPlan("max_temp_fixed_time", None, None, legacy=ENDPOINT),
             id="haverland-wifi-full-fixed-endpoint",
         ),
         pytest.param(
@@ -125,7 +152,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             FULL,
             {"units": "C", "stemp": "20.0", **TEMP},
             {},
-            ActivationPlan("temp_and_time", 21.0, 60, legacy=ENDPOINT),
+            BoostPlan("temp_and_time", 21.0, 60, legacy=ENDPOINT),
             id="wifi-full-temp-and-time-device-defaults",
         ),
         pytest.param(
@@ -133,7 +160,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             FULL,
             {"units": "C", "stemp": "20.0", **BOTH},
             {"boost_temp_c": 23.0, "boost_time": 120},
-            ActivationPlan("temp_and_time", 23.0, 120, legacy=ENDPOINT),
+            BoostPlan("temp_and_time", 23.0, 120, legacy=ENDPOINT),
             id="wifi-full-temp-and-time-ha-preferences",
         ),
         pytest.param(
@@ -141,7 +168,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             FULL,
             {"units": "C", "stemp": "20.0", **FIXED},
             {},
-            ActivationPlan("max_temp_fixed_time", None, None, legacy=ENDPOINT),
+            BoostPlan("max_temp_fixed_time", None, None, legacy=ENDPOINT),
             id="wifi-full-fixed-only",
         ),
         pytest.param(
@@ -152,7 +179,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             },
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, 20.0, 60, legacy=ENDPOINT),
+            BoostPlan(None, 20.0, 60, legacy=ENDPOINT),
             id="storage-config1-keeps-parameters",
         ),
         pytest.param(
@@ -163,7 +190,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             },
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, 20.0, 60, legacy=ENDPOINT),
+            BoostPlan(None, 20.0, 60, legacy=ENDPOINT),
             id="helki-storage-boost",
         ),
         pytest.param(
@@ -174,7 +201,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             },
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, 20.0, 60, legacy=False),
+            BoostPlan(None, 20.0, 60, legacy=False),
             id="storage-config3-stays-on-boost",
         ),
         pytest.param(
@@ -185,7 +212,7 @@ BOTH = {"boost_modes_available": ["temp_and_time", "max_temp_fixed_time"]}
             },
             {"units": "C", "stemp": "20.0"},
             {},
-            ActivationPlan(None, 20.0, 60, legacy=False),
+            BoostPlan(None, 20.0, 60, legacy=False),
             id="storage-config3-2e-stays-on-boost",
         ),
     ],
@@ -239,7 +266,7 @@ def test_runback_request_shape() -> None:
         },
     )
     store = _Prefs(runback_temp_c=18.0, runback_time=60)
-    assert plan_runback(node, state, store) == ActivationPlan(
+    assert plan_runback(node, state, store) == BoostPlan(
         "runback", 18.0, 60, legacy=ENDPOINT
     )
 
@@ -298,7 +325,7 @@ def test_runback_falls_back_to_controller_bounds_and_default_time() -> None:
         FULL,
         {"units": "C", "stemp": "20.0", "boost_modes_available": ["runback"]},
     )
-    assert plan_runback(node, state, _Prefs()) == ActivationPlan(
+    assert plan_runback(node, state, _Prefs()) == BoostPlan(
         "runback", 20.0, 30, legacy=ENDPOINT
     )
 
@@ -334,7 +361,7 @@ def test_runback_low_max_time_is_clamped() -> None:
         {**FULL, "extra_options": {"max_runback_time": 20}},
         {"units": "C", "stemp": "20.0", "boost_modes_available": ["runback"]},
     )
-    assert plan_runback(node, state, _Prefs()) == ActivationPlan(
+    assert plan_runback(node, state, _Prefs()) == BoostPlan(
         "runback", 20.0, 30, legacy=ENDPOINT
     )
 

@@ -1,4 +1,4 @@
-"""Identity-discovery error contract (``identity.async_discover_identity``).
+"""Identity-discovery error contract (``smartbox.session.discover_catalog``).
 
 Plain pytest with an AsyncMock client: pins what discovery does with
 drifted/malformed payloads (exact exception TYPES, never messages) and
@@ -16,13 +16,19 @@ from smartbox.core.merging import boost_config
 from smartbox.device.control_modes import control_mode_available
 from smartbox.protocol.errors import AuthError, SmartboxError, TransportUnavailableError
 from smartbox.protocol.values import BoostConfig
+from smartbox.session import (
+    DeviceCatalog,
+    DeviceEntry,
+    NodeEntry,
+    discover_catalog,
+    discover_membership,
+)
 
 from custom_components.smartbox.const import SmartboxNodeType
 from custom_components.smartbox.identity import (
     SmartboxDeviceInfo,
+    SmartboxIdentity,
     SmartboxNodeInfo,
-    async_discover_identity,
-    async_discover_membership,
     away_offset_available,
     boost_available,
     duty_limit_options,
@@ -31,9 +37,44 @@ from custom_components.smartbox.identity import (
     node_power_limit_available,
     priority_available,
     prog_temps_available,
+    storage_lock_available,
     true_radiant_available,
     window_mode_available,
 )
+from tests.stack import make_device, make_node, node_with
+
+
+async def _discover_identity(
+    client: AsyncMock, reseller: object = None
+) -> SmartboxIdentity:
+    return SmartboxIdentity.from_catalog(await discover_catalog(client, reseller))
+
+
+_DEVICE = make_device(
+    dev_id="dev",
+    name="Box",
+    home_id="home_1",
+    reseller=SimpleNamespace(web_url="https://web_url/", name="Test API name"),
+)
+
+
+def _view(
+    node_type: str,
+    *,
+    pid: str | None = None,
+    setup: dict | None = None,
+    status: dict | None = None,
+    fw: str | None = "1.9",
+):
+    return make_node(
+        _DEVICE,
+        node_type=node_type,
+        pid=pid,
+        fw_version=fw,
+        setup=setup,
+        status=status,
+    )
+
 
 HOME = {"id": "h1", "devs": [{"dev_id": "dev1", "name": "Box"}]}
 NODE = {"node_type": "htr", "type": "htr", "addr": 2, "name": "Heater"}
@@ -78,7 +119,7 @@ def make_client(
 
 async def test_discovery_reads_all_node_facts():
     client = make_client()
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
     assert len(identity.devices) == 1
     assert len(identity.nodes) == 2
     assert identity.complete is True
@@ -95,14 +136,53 @@ async def test_discovery_reads_all_node_facts():
     assert client.get_node_version.call_count == 2
 
 
+def test_view_facts_projects_the_catalog_identity():
+    """The view projects its catalog entry into facts."""
+    catalog = DeviceCatalog(
+        devices=(
+            DeviceEntry(
+                dev_id="dev1",
+                home_id=None,
+                name="Box",
+                model_id=None,
+                sw_version=None,
+                serial_number=None,
+            ),
+        ),
+        nodes=(
+            NodeEntry(
+                dev_id="dev1",
+                node_type="htr",
+                addr=0,
+                name="Heater",
+                version={"pid": "0132", "fw_version": "2.0"},
+                setup={"factory_options": {"boost_config": 2}},
+                status={"stemp": "20.0"},
+            ),
+        ),
+    )
+    node = SmartboxNodeInfo(
+        entry=catalog.nodes[0],
+        device=SmartboxDeviceInfo.from_entry(catalog.devices[0]),
+    )
+
+    facts = node.facts_for()
+    assert facts.pid == "0132"
+    assert facts.fw_version == "2.0"
+    assert facts.setup.raw["factory_options"] == {"boost_config": 2}
+    assert facts.status["stemp"] == "20.0"
+    assert node.boost_available is True
+
+
 async def test_pmo_node_skips_the_status_read():
+    """A power monitor has no status to poll."""
     client = make_client()
-    await async_discover_identity(client, None)
+    await _discover_identity(client, None)
     called_addrs = [
         call.args[1].addr for call in client.get_node_status.await_args_list
     ]
     assert called_addrs == ["2"]  # PMO (addr 9) never status-polled
-    pmo = (await async_discover_identity(client, None)).nodes[1]
+    pmo = (await _discover_identity(client, None)).nodes[1]
     assert pmo.node_type == SmartboxNodeType.PMO
     assert pmo.status == {}
 
@@ -116,7 +196,7 @@ async def test_unknown_wire_type_skips_reads_and_warns(caplog):
         "name": "Towel rail",
     }
     client = make_client(nodes=[unknown])
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     node = identity.nodes[0]
     assert node.supported_wire_type is False
@@ -142,7 +222,7 @@ async def test_discovery_marks_a_device_without_box_power_limit():
         "away_status": {},
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is False
 
@@ -157,7 +237,7 @@ async def test_snapshot_with_connected_still_confirms_absence():
         "away_status": {},
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is False
 
@@ -168,7 +248,7 @@ async def test_payload_without_away_status_keeps_the_surface():
     client.get_power_limit.side_effect = SmartboxError("not found")
     client.get_dev_data.return_value = {"nodes": []}
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
 
@@ -183,7 +263,7 @@ async def test_empty_htr_system_confirms_absence():
         "htr_system": {},
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is False
 
@@ -206,7 +286,7 @@ async def test_htr_system_without_a_limit_confirms_absence(htr_system):
         "htr_system": htr_system,
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is False
 
@@ -232,7 +312,7 @@ async def test_configured_box_power_limit_keeps_the_surface(htr_system):
         "htr_system": htr_system,
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
 
@@ -253,7 +333,7 @@ async def test_discovery_probes_the_box_while_reading_nodes():
     client.get_power_limit.side_effect = get_power_limit
     client.get_nodes.side_effect = get_nodes
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
 
@@ -263,7 +343,7 @@ async def test_discovery_keeps_box_power_limit_when_snapshot_has_htr_system():
     client = make_client()
     client.get_power_limit.side_effect = SmartboxError("forbidden")
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
 
@@ -294,7 +374,7 @@ async def test_discovery_keeps_box_power_limit_when_confirmation_is_inconclusive
     client.get_power_limit.return_value = {}
     client.get_dev_data.return_value = dev_data
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
 
@@ -306,7 +386,7 @@ async def test_confirmation_read_failure_keeps_box_power_limit(error):
     client.get_power_limit.side_effect = SmartboxError("not found")
     client.get_dev_data.side_effect = error
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
 
@@ -320,7 +400,7 @@ async def test_empty_success_body_uses_snapshot_confirmation():
         "away_status": {},
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is False
 
@@ -335,7 +415,7 @@ async def test_value_less_success_body_uses_snapshot_confirmation(value):
         "away_status": {},
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is False
 
@@ -350,7 +430,7 @@ async def test_non_mapping_success_body_uses_snapshot_confirmation(payload):
         "away_status": {},
     }
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is False
 
@@ -361,7 +441,7 @@ async def test_real_power_limit_value_skips_confirmation(value):
     client = make_client()
     client.get_power_limit.return_value = {"power_limit": value}
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
     client.get_dev_data.assert_not_awaited()
@@ -375,7 +455,7 @@ async def test_discovery_keeps_box_power_limit_when_the_probe_is_inconclusive(er
     client = make_client()
     client.get_power_limit.side_effect = error
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.devices[0].box_power_limit_available is True
     client.get_dev_data.assert_not_awaited()
@@ -385,7 +465,7 @@ async def test_discovery_skips_uninstalled_slots():
     """An empty slot is not a node; discovery must not read it."""
     client = make_client(nodes=[UNINSTALLED_NODE, NODE])
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert [node.node_id for node in identity.nodes] == ["dev1_2"]
     assert identity.complete is True
@@ -401,7 +481,7 @@ async def test_discovery_skips_uninstalled_slots():
 async def test_grouped_devices_not_a_list_raises_smartbox_error(homes):
     client = make_client(homes=homes)
     with pytest.raises(SmartboxError):
-        await async_discover_identity(client, None)
+        await _discover_identity(client, None)
 
 
 @pytest.mark.parametrize(
@@ -417,15 +497,15 @@ async def test_drifted_dev_entries(dev, expect):
     client = make_client(homes=[{"id": "h1", "devs": [dev]}])
     if expect == "error":
         with pytest.raises(SmartboxError):
-            await async_discover_identity(client, None)
+            await _discover_identity(client, None)
     else:
-        identity = await async_discover_identity(client, None)
+        identity = await _discover_identity(client, None)
         assert identity.devices == ()
 
 
 async def test_home_without_id_is_skipped():
     client = make_client(homes=[{"no_id": 1}, {"id": "h2", "devs": []}])
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
     assert identity.devices == ()
     assert client.get_nodes.await_count == 0
 
@@ -434,7 +514,7 @@ async def test_nodes_payload_missing_the_nodes_key_is_defensive():
     # a raw (un-unwrapped) nodes payload: non-Mapping entries are skipped,
     # never a crash from discovery itself
     client = make_client(nodes={"nope": []})
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
     assert identity.nodes == ()
 
 
@@ -444,21 +524,21 @@ async def test_a_non_object_node_read_fails_closed(slot):
     client = make_client()
     getattr(client, f"get_node_{slot}").return_value = ["not", "an", "object"]
     with pytest.raises(SmartboxError, match=rf"{slot} payload"):
-        await async_discover_identity(client, None)
+        await _discover_identity(client, None)
 
 
 async def test_a_home_with_an_ill_typed_devs_list_fails_closed():
     """A home whose devs is not a list is not silently treated as empty."""
     client = make_client(homes=[{"id": "h1", "devs": None}])
     with pytest.raises(SmartboxError, match="ill-typed devs list"):
-        await async_discover_identity(client, None)
+        await _discover_identity(client, None)
 
 
 async def test_ill_typed_factory_options_do_not_raise():
     """A null/ill-typed factory_options object reads as no options."""
     client = make_client()
     client.get_node_setup.return_value = {"factory_options": None}
-    node = (await async_discover_identity(client, None)).nodes[0]
+    node = (await _discover_identity(client, None)).nodes[0]
     assert node.boost_available is False
 
 
@@ -492,7 +572,7 @@ def test_boost_config_uses_the_app_enum():
 async def test_node_entry_drift_is_skipped_with_a_bounded_warning(entry, caplog):
     """One malformed node entry is skipped instead of hiding the account."""
     client = make_client(nodes=[entry])
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
     assert identity.nodes == ()
     assert "Skipping malformed node" in caplog.text
     assert "keys=" in caplog.text
@@ -507,7 +587,7 @@ async def test_node_entry_without_a_name_falls_back_to_the_device_name():
     bare KeyError.
     """
     client = make_client(nodes=[{"type": "htr", "addr": 2}])
-    node = (await async_discover_identity(client, None)).nodes[0]
+    node = (await _discover_identity(client, None)).nodes[0]
     assert node.name == "Box"
 
 
@@ -524,8 +604,9 @@ async def test_get_model_code_from_the_pid():
     ):
         client = make_client()
         client.get_node_version.return_value = version
-        node = (await async_discover_identity(client, None)).nodes[0]
-        assert node.pid == version.get("pid")
+        node = (await _discover_identity(client, None)).nodes[0]
+        pid = version.get("pid")
+        assert node.pid == (pid if isinstance(pid, str) and pid else None)
         assert node.hw_version == version.get("hw_version")
         assert node.get_model_code() == expected
 
@@ -534,7 +615,7 @@ async def test_get_model_code_uses_the_given_version_payload():
     """A consumer's live version slot overrides the discovery copy."""
     client = make_client()
     client.get_node_version.return_value = {"pid": "0217"}
-    node = (await async_discover_identity(client, None)).nodes[0]
+    node = (await _discover_identity(client, None)).nodes[0]
     assert node.get_model_code() == "17"
     assert node.get_model_code({"pid": "081c"}) == "1C"
     assert node.get_model_code({}) == "17"  # empty live slot -> discovery
@@ -558,14 +639,14 @@ async def test_protocol_errors_propagate_raw(seam, error):
     client = make_client()
     getattr(client, seam).side_effect = error
     with pytest.raises(type(error)):
-        await async_discover_identity(client, None)
+        await _discover_identity(client, None)
 
 
 async def test_priority_gate_requires_a_box():
     """The app hides radiator priority on a WiFi heater; the gate agrees."""
     client = make_client()
     client.get_node_setup.side_effect = [{"priority": "low"}, {}]
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
     htr = next(
         node for node in identity.nodes if node.node_type == SmartboxNodeType.HTR
     )
@@ -575,7 +656,7 @@ async def test_priority_gate_requires_a_box():
     boxless.get_power_limit.side_effect = SmartboxError("not found")
     boxless.get_dev_data.return_value = {"nodes": [], "away_status": {}}
     boxless.get_node_setup.side_effect = [{"priority": "low"}, {}]
-    identity = await async_discover_identity(boxless, None)
+    identity = await _discover_identity(boxless, None)
     htr = next(
         node for node in identity.nodes if node.node_type == SmartboxNodeType.HTR
     )
@@ -626,7 +707,7 @@ async def test_node_power_limit_gate_reads_the_setup_key():
         {"priority": "low"},  # a heater's setup does not carry the key
         {"power_limit": 1500},  # the pmo node's setup carries it
     ]
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
     by_type = {node.node_type: node for node in identity.nodes}
     assert node_power_limit_available(by_type[SmartboxNodeType.PMO]) is True
     assert node_power_limit_available(by_type[SmartboxNodeType.HTR]) is False
@@ -635,7 +716,7 @@ async def test_node_power_limit_gate_reads_the_setup_key():
 async def test_numeric_string_addr_is_canonicalized():
     """A numeric string address keeps the integer registry identity."""
     client = make_client(nodes=[{**NODE, "addr": "2"}])
-    node = (await async_discover_identity(client, None)).nodes[0]
+    node = (await _discover_identity(client, None)).nodes[0]
     assert node.addr == 2
     assert node.node_id == "dev1_2"
 
@@ -644,7 +725,7 @@ async def test_discovery_is_incomplete_when_a_node_entry_is_skipped():
     """A skipped entry blocks setup-time removal reconciliation."""
     client = make_client(nodes=[NODE, {"type": "htr"}])
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.complete is False
     assert len(identity.nodes) == 1
@@ -653,7 +734,7 @@ async def test_discovery_is_incomplete_when_a_node_entry_is_skipped():
 async def test_discovery_is_incomplete_when_a_home_is_skipped():
     client = make_client(homes=[HOME, {"devs": []}])
 
-    identity = await async_discover_identity(client, None)
+    identity = await _discover_identity(client, None)
 
     assert identity.complete is False
     assert len(identity.devices) == 1
@@ -665,7 +746,7 @@ async def test_discovery_is_incomplete_when_a_home_is_skipped():
 async def test_membership_reads_boxes_node_ids_and_raw_lists():
     client = make_client()
 
-    membership = await async_discover_membership(client)
+    membership = await discover_membership(client)
 
     assert membership.dev_ids == frozenset({"dev1"})
     assert membership.node_ids == frozenset({"dev1_2", "dev1_9"})
@@ -678,7 +759,7 @@ async def test_membership_ignores_uninstalled_slots():
     """An empty slot is absent from membership, so it cannot block removal."""
     client = make_client(nodes=[UNINSTALLED_NODE, NODE, PMO_NODE])
 
-    membership = await async_discover_membership(client)
+    membership = await discover_membership(client)
 
     assert membership.node_ids == frozenset({"dev1_2", "dev1_9"})
     assert membership.unconfirmed_dev_ids == frozenset()
@@ -688,7 +769,7 @@ async def test_membership_marks_a_box_unconfirmed_for_a_malformed_node():
     """A list we could not fully parse never proves one of its nodes gone."""
     client = make_client(nodes=[NODE, {"type": "htr"}])
 
-    membership = await async_discover_membership(client)
+    membership = await discover_membership(client)
 
     assert membership.dev_ids == frozenset({"dev1"})
     assert membership.node_ids == frozenset({"dev1_2"})
@@ -698,7 +779,7 @@ async def test_membership_marks_a_box_unconfirmed_for_a_malformed_node():
 async def test_membership_marks_a_box_unconfirmed_for_a_non_dict_node():
     client = make_client(nodes=[NODE, "junk"])
 
-    membership = await async_discover_membership(client)
+    membership = await discover_membership(client)
 
     assert membership.node_ids == frozenset({"dev1_2"})
     assert membership.unconfirmed_dev_ids == frozenset({"dev1"})
@@ -718,7 +799,7 @@ async def test_membership_marks_a_box_unconfirmed_for_a_non_dict_node():
 async def test_membership_rejects_an_unreadable_account(homes):
     """An unreadable account entry raises rather than looking like an absence."""
     with pytest.raises(SmartboxError):
-        await async_discover_membership(make_client(homes=homes))
+        await discover_membership(make_client(homes=homes))
 
 
 async def test_membership_propagates_a_nodes_read_error():
@@ -726,7 +807,7 @@ async def test_membership_propagates_a_nodes_read_error():
     client.get_nodes.side_effect = TransportUnavailableError("down")
 
     with pytest.raises(TransportUnavailableError):
-        await async_discover_membership(client)
+        await discover_membership(client)
 
 
 def test_duty_limit_options_lhz_family_uses_hard_coded_presets():
@@ -784,62 +865,39 @@ def test_duty_limit_options_lhz_does_not_duplicate_70():
 
 def test_prog_temps_available_does_not_depend_on_live_status():
     """A lost node still advertises the three programme-temperature entities."""
-    node = SimpleNamespace(
-        node_type=SmartboxNodeType.HTR,
-        pid="0402",
-        version={"fw_version": "1.9"},
-        setup={},
-        status={"sync_status": "lost"},
-    )
+    node = _view("htr", pid="0402", status={"sync_status": "lost"})
     assert prog_temps_available(node) is True
 
-    htr_mod = SimpleNamespace(
-        node_type=SmartboxNodeType.HTR_MOD,
-        pid="010A",
-        version={"fw_version": "1.8"},
-        setup={},
-        status={},
-    )
+    htr_mod = _view("htr_mod", pid="010A", fw="1.8")
     assert prog_temps_available(htr_mod) is False
 
 
 def test_thm_28_no_probes_hides_profile_temperatures() -> None:
     """The Tevolve floor thermostat exposes ON/OFF only with no probes."""
-    node = SimpleNamespace(
-        node_type=SmartboxNodeType.THM,
-        pid="0128",
-        version={"fw_version": "1.9"},
-        setup={"extra_options": {"sensor_mode": 3}},
-        status={},
-    )
+    node = _view("thm", pid="0128", setup={"extra_options": {"sensor_mode": 3}})
     assert prog_temps_available(node) is False
-    node.setup = {"extra_options": {"sensor_mode": 2}}
+    node = node_with(node, setup={"extra_options": {"sensor_mode": 2}})
     assert prog_temps_available(node) is True
 
 
 def test_thm_28_no_probes_hides_the_probe_settings() -> None:
     """The NO_PROBES timer hides away, control mode, window and radiance."""
-    node = SimpleNamespace(
-        node_type=SmartboxNodeType.THM,
-        pid="0128",
-        version={"fw_version": "1.9"},
-        setup={
-            "away_offset": "2.0",
-            "control_mode": 0,
-            "factory_options": {
-                "window_mode_available": True,
-                "true_radiant_available": True,
-            },
-            "extra_options": {"sensor_mode": 3},
+    setup = {
+        "away_offset": "2.0",
+        "control_mode": 0,
+        "factory_options": {
+            "window_mode_available": True,
+            "true_radiant_available": True,
         },
-        status={},
-    )
+        "extra_options": {"sensor_mode": 3},
+    }
+    node = _view("thm", pid="0128", setup=setup)
     assert away_offset_available(node) is False
     assert control_mode_available(node.pid, node.node_type, node.setup, "C") is False
     assert window_mode_available(node) is False
     assert true_radiant_available(node) is False
 
-    node.setup["extra_options"] = {"sensor_mode": 2}
+    node = node_with(node, setup={**setup, "extra_options": {"sensor_mode": 2}})
     assert away_offset_available(node) is True
     assert control_mode_available(node.pid, node.node_type, node.setup, "C") is True
     assert window_mode_available(node) is True
@@ -848,13 +906,7 @@ def test_thm_28_no_probes_hides_the_probe_settings() -> None:
 
 def test_water_storage_has_no_profile_temperature_numbers() -> None:
     """ElnurW exposes only ON/OFF_AUTO programme temperatures."""
-    node = SimpleNamespace(
-        node_type=SmartboxNodeType.ACM,
-        pid="082A",
-        version={"fw_version": "1.8"},
-        setup={},
-        status={},
-    )
+    node = _view("acm", pid="082A", fw="1.8")
     assert prog_temps_available(node) is False
 
 
@@ -957,10 +1009,10 @@ def test_boost_availability_follows_the_catalogues():
 
 def test_htr_mod_controller_hides_settings_the_app_does_not_expose():
     """Haverland 0A/FF only lists name, priority and heater power."""
-    node = SimpleNamespace(
+    node = _view(
+        "htr_mod",
         pid="010A",
-        node_type="htr_mod",
-        version={"fw_version": "1.8.0"},
+        fw="1.8.0",
         setup={
             "control_mode": 0,
             "away_offset": "2.0",
@@ -968,8 +1020,6 @@ def test_htr_mod_controller_hides_settings_the_app_does_not_expose():
             "factory_options": {"boost_config": 2},
         },
         status={"locked": False},
-        heater_node=True,
-        boost_available=False,
     )
     assert control_mode_available(node.pid, node.node_type, node.setup, "C") is False
     assert away_offset_available(node) is False
@@ -978,12 +1028,7 @@ def test_htr_mod_controller_hides_settings_the_app_does_not_expose():
 
 def test_max_limit_is_hidden_until_the_pid_is_known() -> None:
     """A version-less node does not get a max-limit entity from setup alone."""
-    node = SimpleNamespace(
-        node_type="htr",
-        pid=None,
-        setup={"max_stemp_limit": "20.0"},
-        version={},
-    )
+    node = _view("htr", pid=None, setup={"max_stemp_limit": "20.0"}, fw=None)
     assert max_temp_limit_available(node) is False
 
 
@@ -997,24 +1042,47 @@ def test_max_limit_is_hidden_where_the_controller_opts_out() -> None:
         ("htr", "0134"),
         ("htr", "011D"),
     ):
-        node = SimpleNamespace(
-            node_type=node_type, pid=pid, setup=setup, version={"fw_version": "1.9"}
-        )
+        node = _view(node_type, pid=pid, setup=setup)
         assert max_temp_limit_available(node) is False
     for pid in ("0402", "0147", "014C"):
-        node = SimpleNamespace(
-            node_type="htr", pid=pid, setup=setup, version={"fw_version": "1.9"}
-        )
+        node = _view("htr", pid=pid, setup=setup)
         assert max_temp_limit_available(node) is True
 
 
 def test_classic_accumulator_has_no_programme_temp_numbers():
     """A classic accumulator's profile numbers would write unsupported temps."""
-    node = SimpleNamespace(
-        node_type="acm",
+    node = _view(
+        "acm",
         pid="0814",
-        version={"fw_version": "1.9"},
         setup={"factory_options": {"ui_mode": 2}},
         status={"sync_status": "lost"},
     )
     assert prog_temps_available(node) is False
+
+
+def test_configuration_url_needs_a_reseller_web_url():
+    assert make_device().configuration_url is None
+    assert (
+        make_device(
+            reseller=SimpleNamespace(web_url="", name="Test API name")
+        ).configuration_url
+        is None
+    )
+    assert (
+        make_device(
+            reseller=SimpleNamespace(web_url="https://web/", name="Test API name")
+        ).configuration_url
+        == "https://web/#home"
+    )
+
+
+def test_pir_enabled_reads_the_setup_extra_options():
+    assert (
+        _view("htr", setup={"extra_options": {"pir_enabled": True}}).pir_enabled is True
+    )
+    assert _view("htr", setup={}).pir_enabled is False
+
+
+def test_storage_lock_available_is_acm_only():
+    assert storage_lock_available(_view("acm", pid="08140000")) is True
+    assert storage_lock_available(_view("htr", pid="01320000")) is False

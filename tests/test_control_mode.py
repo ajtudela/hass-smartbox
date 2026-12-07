@@ -14,7 +14,13 @@ from smartbox.device.control_modes import (
 
 from custom_components.smartbox.product import product_code
 from custom_components.smartbox.select import ControlMode
-from tests.stack import NoopFanout, engine_with_node
+from tests.stack import (
+    NoopFanout,
+    engine_with_node,
+    make_device,
+    make_node,
+    session_for,
+)
 
 DEV = "device_1"
 ADDR = 3
@@ -44,22 +50,21 @@ def _entity(host=None, setup=None) -> ControlMode:
         setup=setup,
         host=host or _Host(),
     )
-    node = MagicMock()
-    node.node_type = "htr"
-    node.name = "Heater"
-    node.node_id = f"{DEV}_{ADDR}"
-    node.addr = ADDR
-    node.dev_id = DEV
-    node.pid = PID
-    node.setup = dict(setup)
-    node.status = {}
-    node.reseller = SimpleNamespace(web_url="https://web_url/", name="Test API name")
-    node.home_id = "home_1"
-    node.hw_version = "1.1"
-    node.supported_wire_type = True
-    node.heater_node = True
-    node.boost_available = False
-    return ControlMode(node, MagicMock(), SimpleNamespace(engine=engine), NoopFanout())
+    node = make_node(
+        make_device(dev_id=DEV, name="Box"),
+        node_type="htr",
+        addr=ADDR,
+        name="Heater",
+        pid=PID,
+        fw_version="1.9",
+        setup=setup,
+    )
+    return ControlMode(
+        node,
+        MagicMock(),
+        SimpleNamespace(session=session_for(engine, node)),
+        NoopFanout(),
+    )
 
 
 def test_confirmed_lhz_relay_htr_map_matches_the_live_cycle() -> None:
@@ -250,7 +255,7 @@ async def test_select_writes_the_wire_index() -> None:
         assert host.posts[-1][1]["control_mode"] == 3
         assert host.posts[-1][1]["priority"] == "low"
     finally:
-        await select._runtime.engine.stop()
+        await select._runtime.session.close()
 
 
 def test_unlisted_acm_defaults_to_the_storage_controller():

@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import replace
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.helpers import (
     device_registry as dr,
@@ -12,19 +12,21 @@ from homeassistant.helpers import (
     issue_registry as ir,
 )
 import pytest
-from smartbox.core.state import NodeAdded
 from smartbox.protocol.errors import SmartboxError
+from smartbox.session import (
+    CatalogChanged,
+    CatalogDiff,
+    MembershipSnapshot,
+    NodeEntry,
+    discover_catalog,
+)
 
 from custom_components.smartbox import membership as membership_mod
 from custom_components.smartbox.const import DOMAIN, SmartboxNodeType
 from custom_components.smartbox.diagnostics import async_get_config_entry_diagnostics
-from custom_components.smartbox.identity import (
-    SmartboxMembership,
-    async_discover_identity,
-)
 from custom_components.smartbox.membership import _format_labels, node_added_issue_id
 from tests.mocks import get_device_by_identifier
-from tests.stack import seed_stack
+from tests.stack import deliver_snapshot, deliver_update, seed_stack
 
 
 @pytest.fixture
@@ -47,16 +49,18 @@ def _snapshot_device_1_only() -> list[dict]:
     return payload
 
 
-def _live_membership(runtime) -> SmartboxMembership:
+def _live_membership(runtime) -> MembershipSnapshot:
     """Render the setup identity as a confirmed membership read."""
     raw: dict[str, list[dict]] = {}
     node_keys: dict[str, str] = {}
     node_devs: dict[str, str] = {}
     for node in runtime.identity.nodes:
-        raw.setdefault(node.dev_id, []).append(dict(node.node_info))
+        raw.setdefault(node.dev_id, []).append(
+            {"type": node.node_type, "addr": str(node.addr), "name": node.entry.name}
+        )
         node_keys[node.node_id] = f"{node.node_type}/{node.addr}"
         node_devs[node.node_id] = node.dev_id
-    return SmartboxMembership(
+    return MembershipSnapshot(
         dev_ids=frozenset(device.dev_id for device in runtime.identity.devices),
         node_ids=frozenset(node.node_id for node in runtime.identity.nodes),
         unconfirmed_dev_ids=frozenset(),
@@ -66,12 +70,12 @@ def _live_membership(runtime) -> SmartboxMembership:
     )
 
 
-def _without_node(membership: SmartboxMembership, node_id: str) -> SmartboxMembership:
+def _without_node(membership: MembershipSnapshot, node_id: str) -> MembershipSnapshot:
     """Return the same read with one node gone (removal confirmed)."""
     return replace(membership, node_ids=membership.node_ids - {node_id})
 
 
-def _without_dev(membership: SmartboxMembership, dev_id: str) -> SmartboxMembership:
+def _without_dev(membership: MembershipSnapshot, dev_id: str) -> MembershipSnapshot:
     """Return the same read with one box and its nodes gone."""
     kept = {
         node_id for node_id, owner in membership.node_devs.items() if owner != dev_id
@@ -151,28 +155,29 @@ def _snapshot_with_new_node() -> list[dict]:
     ]
 
 
-async def test_new_node_raises_one_reload_issue_and_reports_it(
+async def test_new_snapshot_node_materializes_without_a_reload(
     hass, mock_smartbox, config_entry
 ):
-    """A snapshot node missing from REST discovery prompts a reload."""
+    """A snapshot node with live slots is created from the merged catalog.
+
+    The catalog keeps the node the live store holds even when a REST refresh
+    lags, so the entity surface materializes without a reload hint.
+    """
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()
 
-    await config_entry.runtime_data.transport.deliver_snapshot(
-        _snapshot_with_new_node()
-    )
+    await deliver_snapshot(config_entry.runtime_data, _snapshot_with_new_node())
     await hass.async_block_till_done()
 
     issue_id = (DOMAIN, node_added_issue_id(config_entry))
-    issue = ir.async_get(hass).issues[issue_id]
-    assert issue.translation_key == "node_added"
-    assert issue.translation_placeholders == {"nodes": "Desk Heater"}
+    assert issue_id not in ir.async_get(hass).issues
+    assert hass.states.get("climate.desk_heater") is not None
 
     result = await async_get_config_entry_diagnostics(hass, config_entry)
     membership = result["runtime"]["membership"]
     assert membership == {
-        "new_nodes": ["Desk Heater"],
-        "repair_issue_raised": True,
+        "new_nodes": [],
+        "repair_issue_raised": False,
         "pending_removals": [],
     }
 
@@ -211,7 +216,7 @@ async def test_new_node_is_materialized_without_reload(
         prog=mock_smartbox._node_prog["device_1"][0],
     )
 
-    await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+    await deliver_snapshot(runtime, _snapshot_with_new_node())
     await hass.async_block_till_done()
 
     assert (DOMAIN, node_added_issue_id(config_entry)) not in ir.async_get(hass).issues
@@ -232,7 +237,7 @@ async def test_new_node_is_materialized_without_reload(
     }
 
     # A repeated snapshot must not build the same node twice.
-    await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+    await deliver_snapshot(runtime, _snapshot_with_new_node())
     await hass.async_block_till_done()
     climate_entities = [
         entity
@@ -270,7 +275,8 @@ async def test_new_device_is_materialized_without_reload(
         prog=mock_smartbox._node_prog["device_1"][0],
     )
 
-    await config_entry.runtime_data.transport.deliver_snapshot(
+    await deliver_snapshot(
+        config_entry.runtime_data,
         [
             {
                 "id": "home_1",
@@ -293,7 +299,7 @@ async def test_new_device_is_materialized_without_reload(
                     }
                 ],
             }
-        ]
+        ],
     )
     await hass.async_block_till_done()
 
@@ -316,7 +322,8 @@ async def test_a_known_node_does_not_raise(hass, mock_smartbox, config_entry):
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()
 
-    await config_entry.runtime_data.transport.deliver_snapshot(
+    await deliver_snapshot(
+        config_entry.runtime_data,
         [
             {
                 "id": "home_1",
@@ -338,7 +345,7 @@ async def test_a_known_node_does_not_raise(hass, mock_smartbox, config_entry):
                     }
                 ],
             }
-        ]
+        ],
     )
     await hass.async_block_till_done()
 
@@ -366,16 +373,21 @@ async def test_refresh_retries_until_rest_lists_the_node(
         status=mock_smartbox._node_status["device_1"][0],
         prog=mock_smartbox._node_prog["device_1"][0],
     )
-    refreshed = await async_discover_identity(
-        runtime.client, runtime.identity.devices[0].reseller
+    refreshed = await discover_catalog(
+        runtime.session._client, runtime.identity.devices[0].reseller
     )
 
     with patch.object(
-        membership_mod,
-        "async_discover_identity",
-        new=AsyncMock(side_effect=[runtime.identity, refreshed]),
+        runtime.session,
+        "refresh_catalog",
+        new=AsyncMock(
+            side_effect=[
+                runtime.session.catalog,
+                refreshed,
+            ]
+        ),
     ):
-        await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+        await deliver_snapshot(runtime, _snapshot_with_new_node())
         await hass.async_block_till_done()
 
     assert (DOMAIN, node_added_issue_id(config_entry)) not in ir.async_get(hass).issues
@@ -403,7 +415,7 @@ async def test_pause_defers_and_resume_materializes(hass, mock_smartbox, config_
     )
 
     await runtime.membership.async_pause()
-    await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+    await deliver_snapshot(runtime, _snapshot_with_new_node())
     await hass.async_block_till_done()
     assert hass.states.get("climate.desk_heater") is None
     assert runtime.membership.new_nodes
@@ -434,7 +446,7 @@ async def test_close_prevents_new_refresh_tasks(hass, mock_smartbox, config_entr
     )
     runtime.membership.close()
 
-    await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+    await deliver_snapshot(runtime, _snapshot_with_new_node())
     await hass.async_block_till_done()
     assert hass.states.get("climate.desk_heater") is None
     assert runtime.membership.facts["new_nodes"] == []
@@ -470,11 +482,11 @@ async def test_refresh_failure_falls_back_to_the_reload_issue(
     )
 
     with patch.object(
-        membership_mod,
-        "async_discover_identity",
+        runtime.session,
+        "refresh_catalog",
         new=AsyncMock(side_effect=RuntimeError("backend down")),
     ):
-        await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+        await deliver_snapshot(runtime, _snapshot_with_new_node())
         await hass.async_block_till_done()
 
     issue = ir.async_get(hass).issues[(DOMAIN, node_added_issue_id(config_entry))]
@@ -503,14 +515,14 @@ async def test_pause_cancels_an_in_flight_refresh(hass, mock_smartbox, config_en
     )
     started = asyncio.Event()
 
-    async def slow_discover(*args, **kwargs):
+    async def slow_discover():
         started.set()
         await asyncio.sleep(60)
         msg = "cancelled refresh should not return"
         raise AssertionError(msg)
 
-    with patch.object(membership_mod, "async_discover_identity", new=slow_discover):
-        await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+    with patch.object(runtime.session, "refresh_catalog", new=slow_discover):
+        await deliver_snapshot(runtime, _snapshot_with_new_node())
         await started.wait()
         await runtime.membership.async_pause()
         assert hass.states.get("climate.desk_heater") is None
@@ -541,8 +553,8 @@ async def test_a_transient_refresh_failure_is_retried_with_the_backoff(
         status=mock_smartbox._node_status["device_1"][0],
         prog=mock_smartbox._node_prog["device_1"][0],
     )
-    refreshed = await async_discover_identity(
-        runtime.client, runtime.identity.devices[0].reseller
+    refreshed = await discover_catalog(
+        runtime.session._client, runtime.identity.devices[0].reseller
     )
     delays: list[float] = []
 
@@ -555,11 +567,16 @@ async def test_a_transient_refresh_failure_is_retried_with_the_backoff(
     monkeypatch.setattr(membership_mod, "_REFRESH_BACKOFF_SECONDS", (5.0, 15.0, 45.0))
 
     with patch.object(
-        membership_mod,
-        "async_discover_identity",
-        new=AsyncMock(side_effect=[RuntimeError("transient"), refreshed]),
+        runtime.session,
+        "refresh_catalog",
+        new=AsyncMock(
+            side_effect=[
+                RuntimeError("transient"),
+                refreshed,
+            ]
+        ),
     ):
-        await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+        await deliver_snapshot(runtime, _snapshot_with_new_node())
         await hass.async_block_till_done()
 
     assert delays == [0.0, 5.0]
@@ -578,12 +595,14 @@ async def test_a_reconcile_failure_raises_the_reload_issue(
     with patch.object(
         runtime.membership, "_reconcile", side_effect=RuntimeError("bad identity")
     ):
-        await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+        await deliver_snapshot(runtime, _snapshot_with_new_node())
         await hass.async_block_till_done()
 
     issue = ir.async_get(hass).issues[(DOMAIN, node_added_issue_id(config_entry))]
     assert issue.translation_placeholders == {"nodes": "Desk Heater"}
-    assert hass.states.get("climate.desk_heater") is None
+    # The entity was built from the merged catalog before reconciliation
+    # failed; the issue keeps the node visible for the next reload attempt.
+    assert hass.states.get("climate.desk_heater") is not None
 
 
 async def test_a_pending_node_that_vanished_clears_without_an_issue(
@@ -616,6 +635,34 @@ async def test_resume_without_pending_keeps_the_watcher_idle(
     assert runtime.membership._refresh_task is None
 
 
+async def test_a_removal_during_refresh_is_swept_after_refresh(
+    hass, mock_smartbox, config_entry
+):
+    """A node omitted by the refreshed catalog is queued even with no diff."""
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = config_entry.runtime_data
+    membership = runtime.membership
+    removed = next(
+        node
+        for node in runtime.identity.nodes
+        if node.node_type == SmartboxNodeType.HTR
+    )
+    refreshed = runtime.session.catalog.without_node(removed.dev_id, removed.node_key)
+    assert removed.node_id in membership._known_nodes
+
+    with patch.object(
+        runtime.session,
+        "refresh_catalog",
+        new=AsyncMock(return_value=refreshed),
+    ):
+        await membership._async_refresh()
+
+    assert removed.node_id in membership._removals
+    membership.close()
+    await hass.async_block_till_done()
+
+
 async def test_a_closed_watcher_stops_before_the_first_attempt(
     hass, mock_smartbox, config_entry
 ):
@@ -626,8 +673,8 @@ async def test_a_closed_watcher_stops_before_the_first_attempt(
     runtime.membership.close()
 
     with patch.object(
-        membership_mod,
-        "async_discover_identity",
+        runtime.session,
+        "refresh_catalog",
         new=AsyncMock(side_effect=AssertionError("must not refresh")),
     ):
         await runtime.membership._async_refresh()
@@ -642,14 +689,14 @@ async def test_close_cancels_an_in_flight_refresh(hass, mock_smartbox, config_en
     runtime = config_entry.runtime_data
     started = asyncio.Event()
 
-    async def slow_discover(*args, **kwargs):
+    async def slow_discover():
         started.set()
         await asyncio.sleep(60)
         msg = "cancelled refresh should not return"
         raise AssertionError(msg)
 
-    with patch.object(membership_mod, "async_discover_identity", new=slow_discover):
-        await runtime.transport.deliver_snapshot(_snapshot_with_new_node())
+    with patch.object(runtime.session, "refresh_catalog", new=slow_discover):
+        await deliver_snapshot(runtime, _snapshot_with_new_node())
         await started.wait()
         runtime.membership.close()
         await hass.async_block_till_done()
@@ -667,7 +714,9 @@ async def test_a_new_node_on_an_unknown_device_labels_the_device(
     runtime = config_entry.runtime_data
 
     await runtime.membership._on_change(
-        NodeAdded(dev_id="device_9", node_key="htr/0", name="Attic")
+        CatalogChanged(
+            CatalogDiff(nodes_added=(NodeEntry("device_9", "htr", 0, "Attic"),))
+        )
     )
     await runtime.membership.async_pause()
 
@@ -706,12 +755,12 @@ async def test_a_removed_node_is_removed_after_confirmation(
     membership = _without_node(_live_membership(runtime), "device_1_1")
 
     with patch.object(
-        membership_mod,
-        "async_discover_membership",
+        runtime.session,
+        "read_membership",
         new=AsyncMock(return_value=membership),
     ):
-        await runtime.transport.deliver_update(
-            "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+        await deliver_update(
+            runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
         )
         await hass.async_block_till_done()
 
@@ -730,17 +779,17 @@ async def test_a_contradicted_removal_cancels_and_heals_the_store(
     membership = _live_membership(runtime)
 
     with patch.object(
-        membership_mod,
-        "async_discover_membership",
+        runtime.session,
+        "read_membership",
         new=AsyncMock(return_value=membership),
     ):
-        await runtime.transport.deliver_update(
-            "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+        await deliver_update(
+            runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
         )
         await hass.async_block_till_done()
 
     assert get_device_by_identifier(registry, (DOMAIN, "device_1_1")) is not None
-    assert runtime.engine.node("device_1", "acm/1") is not None
+    assert runtime.session.node("device_1", "acm/1") is not None
     assert runtime.membership.facts["pending_removals"] == []
 
 
@@ -752,14 +801,12 @@ async def test_a_returning_node_cancels_the_pending_removal(
     runtime = await _setup_and_seed(hass, mock_smartbox, config_entry)
     registry = dr.async_get(hass)
 
-    await runtime.transport.deliver_update(
-        "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+    await deliver_update(
+        runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
     )
     assert runtime.membership.facts["pending_removals"]
 
-    await runtime.transport.deliver_update(
-        "device_1", "/mgr/nodes", {"nodes": NODES_WITH_ACM}
-    )
+    await deliver_update(runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITH_ACM})
     await hass.async_block_till_done()
 
     assert runtime.membership.facts["pending_removals"] == []
@@ -776,14 +823,14 @@ async def test_a_failed_confirmation_never_removes_and_is_retried(
 
     with (
         patch.object(
-            membership_mod,
-            "async_discover_membership",
+            runtime.session,
+            "read_membership",
             new=AsyncMock(side_effect=[SmartboxError("down"), membership]),
         ),
         caplog.at_level(logging.WARNING, logger=membership_mod.__name__),
     ):
-        await runtime.transport.deliver_update(
-            "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+        await deliver_update(
+            runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
         )
         await hass.async_block_till_done()
 
@@ -805,9 +852,9 @@ async def test_an_unconfirmed_node_list_keeps_the_device(
     )
     read = AsyncMock(return_value=membership)
 
-    with patch.object(membership_mod, "async_discover_membership", new=read):
-        await runtime.transport.deliver_update(
-            "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+    with patch.object(runtime.session, "read_membership", new=read):
+        await deliver_update(
+            runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
         )
         for _ in range(5):
             await asyncio.sleep(0)
@@ -835,11 +882,11 @@ async def test_a_missing_box_is_removed_with_its_node_devices(
     membership = _without_dev(_live_membership(runtime), "device_2")
 
     with patch.object(
-        membership_mod,
-        "async_discover_membership",
+        runtime.session,
+        "read_membership",
         new=AsyncMock(return_value=membership),
     ):
-        await runtime.transport.deliver_snapshot(_snapshot_device_1_only())
+        await deliver_snapshot(runtime, _snapshot_device_1_only())
         await hass.async_block_till_done()
 
     assert get_device_by_identifier(registry, (DOMAIN, "device_2")) is None
@@ -861,7 +908,9 @@ async def test_incomplete_discovery_defers_setup_reconciliation(
     )
     membership = runtime.membership
     membership._removals.clear()
-    membership._identity = replace(runtime.identity, complete=False)
+    membership._identity = replace(
+        runtime.identity, catalog=replace(runtime.identity.catalog, complete=False)
+    )
 
     membership.async_start()
     await hass.async_block_till_done()
@@ -878,8 +927,8 @@ async def test_close_stops_a_pending_removal(
     runtime = await _setup_and_seed(hass, mock_smartbox, config_entry)
     registry = dr.async_get(hass)
 
-    await runtime.transport.deliver_update(
-        "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+    await deliver_update(
+        runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
     )
     assert runtime.membership.facts["pending_removals"]
 
@@ -897,9 +946,7 @@ async def test_a_lost_node_is_not_a_membership_removal(
     runtime = await _setup_and_seed(hass, mock_smartbox, config_entry)
     registry = dr.async_get(hass)
 
-    await runtime.transport.deliver_update(
-        "device_1", "/htr/0/status", {"sync_status": "lost"}
-    )
+    await deliver_update(runtime, "device_1", "/htr/0/status", {"sync_status": "lost"})
     await hass.async_block_till_done()
 
     assert runtime.membership.facts["pending_removals"] == []
@@ -940,21 +987,19 @@ async def test_a_returning_node_restores_its_device_and_entity_ids(
     membership = _without_node(_live_membership(runtime), "device_1_1")
 
     with patch.object(
-        membership_mod,
-        "async_discover_membership",
+        runtime.session,
+        "read_membership",
         new=AsyncMock(return_value=membership),
     ):
-        await runtime.transport.deliver_update(
-            "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+        await deliver_update(
+            runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
         )
         await hass.async_block_till_done()
     assert get_device_by_identifier(registry, (DOMAIN, "device_1_1")) is None
 
     # The account lists it again: the node-list frame re-adds the shell and
     # the builder reconstructs the entities from the REST identity.
-    await runtime.transport.deliver_update(
-        "device_1", "/mgr/nodes", {"nodes": NODES_WITH_ACM}
-    )
+    await deliver_update(runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITH_ACM})
     await hass.async_block_till_done()
 
     restored = get_device_by_identifier(registry, (DOMAIN, "device_1_1"))
@@ -973,9 +1018,9 @@ async def test_confirmation_gives_up_after_bounded_failed_reads(
     registry = dr.async_get(hass)
     read = AsyncMock(side_effect=SmartboxError("down"))
 
-    with patch.object(membership_mod, "async_discover_membership", new=read):
-        await runtime.transport.deliver_update(
-            "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+    with patch.object(runtime.session, "read_membership", new=read):
+        await deliver_update(
+            runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
         )
         await hass.async_block_till_done()
 
@@ -993,8 +1038,8 @@ async def test_unload_cancels_a_pending_removal(
     runtime = await _setup_and_seed(hass, mock_smartbox, config_entry)
     registry = dr.async_get(hass)
 
-    await runtime.transport.deliver_update(
-        "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
+    await deliver_update(
+        runtime, "device_1", "/mgr/nodes", {"nodes": NODES_WITHOUT_ACM}
     )
     assert runtime.membership.facts["pending_removals"]
 
@@ -1002,3 +1047,19 @@ async def test_unload_cancels_a_pending_removal(
     await hass.async_block_till_done()
 
     assert get_device_by_identifier(registry, (DOMAIN, "device_1_1")) is not None
+
+
+async def test_refresh_diff_queues_live_removals(hass, mock_smartbox, config_entry):
+    """A removal seen during a refresh is queued, not left to the stale sweep."""
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    watcher = config_entry.runtime_data.membership
+    watcher._queue_node_removal = MagicMock()
+    watcher._queue_box_removal = MagicMock()
+    diff = CatalogDiff(
+        nodes_removed=(("device_1", "htr/2"),),
+        devices_removed=("device_2",),
+    )
+    watcher._handle_refresh_diff(diff)
+    watcher._queue_node_removal.assert_called_once_with("device_1", "htr/2")
+    watcher._queue_box_removal.assert_called_once_with("device_2")

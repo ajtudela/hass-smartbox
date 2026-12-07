@@ -1,16 +1,15 @@
 """HA adapter: entity base, change fan-out + typed state accessors.
 
-Entities read the versioned store (:mod:`smartbox.core.engine`) rather than
-holding state: state is fetched per-change from the engine, updates arrive
-through ONE shared engine subscription (the fan-out below), and wire-shaped
-values are decoded with the :mod:`smartbox.protocol.values` primitives.
+Entities read the session's live state rather than holding state: state is
+fetched per-change from the session, updates arrive through ONE shared session
+subscription (the fan-out below), and wire-shaped values are decoded with the
+:mod:`smartbox.protocol.values` primitives.
 
-The engine takes any number of async subscribers and has no unsubscribe, so
-``EngineChangeFanOut`` holds ONE subscription for the runtime's lifetime and
-routes changes to per-entity sync callbacks, which it can unregister. Entities
-register on ``async_added_to_hass`` and unregister on
-``async_will_remove_from_hass``; the runtime builder creates the fan-out once
-per entry (``SmartboxRuntime.fanout``).
+The session returns an unsubscribe callable, so ``EngineChangeFanOut`` holds
+ONE subscription for the runtime's lifetime, routes changes to per-entity sync
+callbacks, and releases the subscription at teardown. Entities register on
+``async_added_to_hass`` and unregister on ``async_will_remove_from_hass``; the
+runtime builder creates the fan-out once per entry (``SmartboxRuntime.fanout``).
 
 Callbacks are sync and run inline on the event loop (the engine awaits its
 handlers inside ``_notify``), so a callback calls ``async_write_ha_state()``
@@ -20,13 +19,13 @@ directly.
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine, Mapping
+import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
-from smartbox.core.merging import max_stemp_limit_node, parse_max_stemp_limit
-from smartbox.core.state import (
+from smartbox.core import (
     Change,
     DeviceRemoved,
     FeedChange,
@@ -36,30 +35,23 @@ from smartbox.core.state import (
     NodeState,
     node_key,
 )
+from smartbox.device import BoostOptions, controller_for, product_code
 from smartbox.device.profile import ControllerProfile, resolve_profile
+from smartbox.device.view import NodeView
 from smartbox.protocol.client import NodeRef
 from smartbox.protocol.errors import SmartboxError
-from smartbox.protocol.values import (
-    celsius_to_node_units,
-    node_units_to_celsius,
-    parse_number,
-    parse_number_or_none,
-)
+from smartbox.session import CatalogChanged
 
-from .const import (
-    CONF_DISPLAY_ENTITY_PICTURES,
-    DEFAULT_BOOST_TEMP,
-    DEFAULT_BOOST_TIME,
-    DOMAIN,
-)
+from .const import CONF_DISPLAY_ENTITY_PICTURES, DOMAIN
 from .devices import node_link
 from .exceptions import user_error
 from .product import product_label
 
 if TYPE_CHECKING:
-    from smartbox.core.engine import SmartboxEngine
     from smartbox.core.state import DeviceState
+    from smartbox.device import NodeFacts
     from smartbox.protocol.reseller import SmartboxReseller
+    from smartbox.session import SmartboxSession
 
     from . import SmartboxConfigEntry, SmartboxRuntime
     from .identity import SmartboxDeviceInfo, SmartboxNodeInfo
@@ -69,24 +61,11 @@ __all__ = [
     "SmartboxAdapterEntity",
     "SmartboxBoxAdapterEntity",
     "SmartboxNodeAdapterEntity",
-    "node_boost_params",
-    "node_extra_options",
-    "node_max_stemp_limit",
-    "node_power_limit",
-    "node_runback_limits",
-    "node_runback_params",
-    "node_setup_bool",
-    "node_setup_float",
-    "node_units",
 ]
 
 
 ChangeCallback = Callable[[Change], None]
 Unregister = Callable[[], None]
-
-# extra_options.version >= 2 stores temperature fields in Celsius rather than
-# the node's display unit (the vendor app's hasExtraOptionTempsInCelsius).
-_EXTRA_OPTIONS_CELSIUS_VERSION = 2.0
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,15 +80,23 @@ class EngineChangeFanOut:
     ``PRESET_AWAY`` comes from the device away flag). Callbacks are sync and
     receive the raw ``Change``.
 
-    The subscription is never cancelled (the engine has no unsubscribe), so
-    with zero registrations the fan-out is a no-op.
+    With zero registrations the fan-out is a no-op. ``close`` releases the
+    session subscription.
     """
 
-    def __init__(self, engine: SmartboxEngine) -> None:
-        """Subscribe to the engine's change stream."""
-        self._engine = engine
+    def __init__(self, session: SmartboxSession) -> None:
+        """Subscribe to the session's change stream."""
         self._regs: list[tuple[str, str | None, ChangeCallback]] = []
-        engine.subscribe(self._on_change)
+        self._closed = False
+        self._unsubscribe = session.subscribe(self._on_change)
+
+    def close(self) -> None:
+        """Release the session subscription; idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        self._unsubscribe()
+        self._regs.clear()
 
     def register_node(
         self, dev_id: str, node_key: str, callback: ChangeCallback
@@ -124,15 +111,24 @@ class EngineChangeFanOut:
     def _register(
         self, dev_id: str, node_key: str | None, callback: ChangeCallback
     ) -> Unregister:
+        if self._closed:
+            return lambda: None
         reg = (dev_id, node_key, callback)
         self._regs.append(reg)
 
         def _unregister() -> None:
-            self._regs.remove(reg)
+            with contextlib.suppress(ValueError):
+                self._regs.remove(reg)
 
         return _unregister
 
-    async def _on_change(self, change: Change) -> None:
+    async def _on_change(self, change: Change | CatalogChanged) -> None:  # noqa: C901
+        if self._closed:
+            return
+        if isinstance(change, CatalogChanged):
+            # Catalog membership drives the membership watcher; entities keep
+            # rendering live state from their registered callbacks.
+            return
         if isinstance(change, (NodeAdded, NodeRemoved, DeviceRemoved)):
             # Membership changes are not entity state: the membership watcher
             # owns additions and removals, and a removed node's slot changes
@@ -217,11 +213,11 @@ class SmartboxAdapterEntity(Entity):
         """Return the current node state, or None while it is unknown."""
         if self._node_key is None:
             return None
-        return self._runtime.engine.node(self._dev_id, self._node_key)
+        return self._runtime.session.node(self._dev_id, self._node_key)
 
     def _device_state(self) -> DeviceState | None:
         """Return the current device state, or None while it is unknown."""
-        return self._runtime.engine.device(self._dev_id)
+        return self._runtime.session.device(self._dev_id)
 
     @property
     def available(self) -> bool:
@@ -239,7 +235,7 @@ class SmartboxAdapterEntity(Entity):
         as long as the session stayed down. The connectivity sensor reports the
         flag as its STATE and overrides this.
         """
-        if not self._runtime.engine.feed.available:
+        if not self._runtime.session.feed.available:
             return False
         if self._node_key is None:
             return self._device_state() is not None
@@ -328,44 +324,82 @@ class SmartboxNodeAdapterEntity(SmartboxAdapterEntity):
         self._attr_unique_id = f"{node.node_id}_{attr_key}"
         self._attr_translation_key = attr_key
         self._reseller = node.reseller
+        web_url = node.reseller.web_url
         self._configuration_url = (
-            f"{node.reseller.web_url}#/{node.home_id}"
+            f"{web_url}#/{node.home_id}"
             f"/dev/{node.node_id}/{node.node_type}/{node.addr}/setup"
+            if web_url
+            else None
         )
         self._apply_display_entity_picture(entry, node.reseller)
         _LOGGER.debug("Created node unique_id=%r", self.unique_id)
 
+    def _runtime_facts(self) -> NodeFacts:
+        """Return the session's live-precedence facts for this node.
+
+        The session owns the projection. A hand-built test entity may not be
+        attached to a session, so the fallback applies the same per-slot rule
+        through ``NodeFacts.with_state`` instead of rebuilding a second
+        precedence.
+        """
+        node = self._node
+        runtime: SmartboxRuntime | None = getattr(self, "_runtime", None)
+        if runtime is not None:
+            dev_id = self._dev_id
+            key = getattr(self, "_node_key", None) or node_key(
+                node.node_type, node.addr
+            )
+            try:
+                return runtime.session.facts(dev_id, key)
+            except KeyError:
+                _LOGGER.debug(
+                    "Session catalog has no facts for %s/%s; using the node view",
+                    dev_id,
+                    key,
+                )
+        facts: NodeFacts = node.facts
+        return facts.with_state(self._node_state())
+
+    @property
+    def _facts(self) -> NodeFacts:
+        """The merged discovery/live facts for this node."""
+        return self._runtime_facts()
+
+    @property
+    def _setup(self) -> Mapping[str, Any]:
+        """The merged setup body (discovery fallback included)."""
+        return self._facts.setup
+
     @property
     def _status(self) -> dict[str, Any]:
-        """The node's current wire status ({} until the first frame)."""
-        state = self._node_state()
-        return state.status if state is not None else {}
+        """The merged status body (discovery fallback included)."""
+        return dict(self._facts.status)
+
+    @property
+    def _node_view(self) -> NodeView:
+        """A typed view over the merged discovery/live facts."""
+        return NodeView.from_facts(self._facts)
+
+    def _boost_options(self, facts: NodeFacts | None = None) -> BoostOptions:
+        """Resolve the status-dependent boost surface for this entity."""
+        resolved = self._runtime_facts() if facts is None else facts
+        return controller_for(resolved).boost_options(resolved)
 
     @property
     def _live_pid(self) -> str | None:
-        """The PID from the live version slot, falling back to discovery.
-
-        A node whose REST version read failed still gets its PID from the
-        first pushed version frame; runtime semantics must use that value.
-        """
-        state = self._node_state()
-        version = state.version if state is not None else None
-        if isinstance(version, Mapping):
-            pid = version.get("pid")
-            if isinstance(pid, str) and pid:
-                return pid
-        return self._node.pid
+        """The PID from the live version slot, falling back to discovery."""
+        return self._facts.pid
 
     @property
     def _live_fw_version(self) -> str | None:
         """The firmware version from the live version slot, else discovery."""
-        state = self._node_state()
-        version = state.version if state is not None else None
-        if isinstance(version, Mapping):
-            fw_version = version.get("fw_version")
-            if isinstance(fw_version, str) and fw_version:
-                return fw_version
-        return self._node.version.get("fw_version")
+        return self._facts.fw_version
+
+    @property
+    def _model_code(self) -> str | None:
+        """The decoded product code from the merged version slot."""
+        pid = self._facts.pid
+        return product_code(pid) if pid is not None else None
 
     def _controller_profile(
         self, max_limit_c: float | None = None
@@ -374,15 +408,13 @@ class SmartboxNodeAdapterEntity(SmartboxAdapterEntity):
 
         ``max_limit_c`` overrides the programme ceiling; the default keeps the
         controller catalogue. Callers that want the stored setup limit pass
-        ``node_max_stemp_limit_c(state)``.
+        ``self._node_view.max_stemp_limit_c()``.
         """
-        state = self._node_state()
-        setup = state.setup if state is not None and state.setup else self._node.setup
         return resolve_profile(
             self._node.node_type,
             self._live_pid,
             self._live_fw_version,
-            setup,
+            self._setup,
             max_limit_c=max_limit_c,
         )
 
@@ -412,7 +444,17 @@ class SmartboxNodeAdapterEntity(SmartboxAdapterEntity):
             sw_version=str(fw_version) if fw_version else None,
             configuration_url=self._configuration_url,
         )
-        info.update(node_link(self.hass, self._entry_id, self._node.dev_id))
+        link = node_link(self.hass, self._entry_id, self._node.dev_id)
+        if isinstance(link, Mapping):
+            # HA 2026.5-2026.7: DeviceInfo is the identifier-based TypedDict.
+            info.update(link)
+        else:
+            # HA 2026.8+: DeviceInfo is a dataclass; set the field directly
+            # instead of calling the deprecated DeviceInfo.update().
+            for name in ("via_device", "via_device_id"):
+                value = getattr(link, name, None)
+                if value is not None:
+                    setattr(info, name, value)
         return info
 
 
@@ -457,219 +499,3 @@ class SmartboxBoxAdapterEntity(SmartboxAdapterEntity):
             serial_number=str(self._device.serial_number),
             configuration_url=self._configuration_url,
         )
-
-
-def node_units(state: NodeState | None) -> str | None:
-    """Return the node's temperature unit ("C"/"F") from ``status["units"]``.
-
-    None when absent or not a string.
-    """
-    if state is None:
-        return None
-    units = state.status.get("units")
-    return units if isinstance(units, str) else None
-
-
-def node_setup_bool(state: NodeState | None, key: str) -> bool | None:
-    """Return a boolean setup key (``window_mode_enabled``, ``true_radiant_enabled``).
-
-    A JSON bool in the node setup. None when absent, not a bool, or the node is
-    unknown: entities render UNKNOWN rather than raising.
-    """
-    if state is None:
-        return None
-    value = state.setup.get(key)
-    return value if isinstance(value, bool) else None
-
-
-def node_setup_float(state: NodeState | None, key: str) -> float | None:
-    """Return a stringified numeric setup key (``away_offset`` style) as a float.
-
-    The wire is stringly typed for setup numbers ("2.0", "12.5"). None when
-    absent or None; any other malformed value raises ``SmartboxError``.
-    """
-    if state is None:
-        return None
-    value = state.setup.get(key)
-    if value is None:
-        return None
-    try:
-        return parse_number(value)
-    except SmartboxError as ex:
-        # Server-controlled setup data: an entity property must render
-        # unknown, not stop every state write for the entity.
-        _LOGGER.debug("Ignoring malformed setup %r: %s", key, ex)
-        return None
-
-
-def node_max_stemp_limit(state: NodeState | None) -> float | None:
-    """Return the setup ``max_stemp_limit`` ceiling IN THE NODE'S UNIT.
-
-    The wire field is Celsius regardless of the node's display unit (the
-    vendor app converts both ways, docs/api-contract.md §5.2/§7 item 2), so
-    the value is converted into the node's unit before any entity sees it.
-    A stringified float; ``"0.0"`` is the DISABLED sentinel
-    (docs/api-contract.md §5 live fixtures), so any value <= 0 reads as None.
-    The memory of the last non-zero limit lives with the limit switch
-    (``RestoreEntity``), not here.
-    """
-    return max_stemp_limit_node(state)
-
-
-def node_max_stemp_limit_c(state: NodeState | None) -> float | None:
-    """Return the setup ``max_stemp_limit`` ceiling in Celsius.
-
-    The wire field is Celsius; the entity-facing helper converts it to the
-    node's display unit. Programme ranges are computed in Celsius and need
-    the raw value. ``0.0`` is the disabled sentinel.
-    """
-    if state is None:
-        return None
-    return parse_max_stemp_limit(state.setup.get("max_stemp_limit"))
-
-
-def node_power_limit(state: NodeState | None) -> int | None:
-    """Return the node's OWN power limit from ``setup["power_limit"]``.
-
-    A separate setting from the box ``htr_system`` limit, observed on pmo
-    nodes; the app writes it through the node's own endpoint
-    (docs/api-ws-user.md §2.3). The live capture carries it as a number; an
-    absent or unparseable value reads as None (entity properties must not
-    raise on malformed wire data).
-    """
-    if state is None:
-        return None
-    value = state.setup.get("power_limit")
-    if value is None:
-        return None
-    number = parse_number_or_none(value)
-    if number is None:
-        return None
-    return int(number)
-
-
-def node_extra_options(state: NodeState | None) -> dict[str, Any]:
-    """Return the setup's ``extra_options`` object (empty when absent).
-
-    A JSON object under the node setup; an absent or non-object value reads as
-    empty.
-    """
-    if state is None:
-        return {}
-    extra = state.setup.get("extra_options")
-    return extra if isinstance(extra, dict) else {}
-
-
-def extra_options_temps_in_celsius(state: NodeState | None) -> bool:
-    """Whether ``extra_options`` temperature values are Celsius (version >= 2).
-
-    The vendor app's ``hasExtraOptionTempsInCelsius`` reads
-    ``setup.extra_options.version`` and switches the boost/runback/setback
-    temperature scale at 2. Older nodes keep those fields in node units.
-    """
-    if state is None:
-        return False
-    version = node_extra_options(state).get("version")
-    if isinstance(version, bool) or not isinstance(version, (int, float, str)):
-        return False
-    parsed = parse_number_or_none(version)
-    return parsed is not None and parsed >= _EXTRA_OPTIONS_CELSIUS_VERSION
-
-
-def _extra_temp_to_node_units(state: NodeState | None, value: object) -> float | None:
-    """Decode an ``extra_options`` temperature into the node's scale."""
-    number = parse_number_or_none(value)
-    if number is None:
-        return None
-    if node_units(state) == "F" and extra_options_temps_in_celsius(state):
-        return celsius_to_node_units(number, "F")
-    return number
-
-
-def extra_temp_from_node_units(state: NodeState | None, value: float) -> float:
-    """Encode a node-scale temperature for ``extra_options``.
-
-    ``extra_options.version >= 2`` stores temperatures in Celsius even on a
-    Fahrenheit node. A version-less/older extra_options block uses the node's
-    scale, so the value passes through.
-    """
-    if node_units(state) == "F" and extra_options_temps_in_celsius(state):
-        return node_units_to_celsius(value, "F")
-    return value
-
-
-def node_boost_params(state: NodeState | None) -> tuple[float | None, float | None]:
-    """Return ``(boost_temp, boost_time_min)`` decoded from ``extra_options``.
-
-    Absent keys fall back to DEFAULT_BOOST_TEMP / DEFAULT_BOOST_TIME; a
-    malformed present value reads as None, because entity properties must not
-    raise on malformed wire data. ``extra_options.version >= 2`` stores
-    temperatures in Celsius, so those are converted into the node's scale.
-    """
-    extra = node_extra_options(state)
-    units = node_units(state)
-    params: list[float | None] = []
-    for key, default in (
-        ("boost_temp", DEFAULT_BOOST_TEMP),
-        ("boost_time", DEFAULT_BOOST_TIME),
-    ):
-        if key == "boost_temp":
-            if key in extra:
-                params.append(_extra_temp_to_node_units(state, extra[key]))
-            else:
-                value = float(default)
-                if units == "F":
-                    value = celsius_to_node_units(value, "F")
-                params.append(value)
-            continue
-        params.append(parse_number_or_none(extra.get(key, default)))
-    return params[0], params[1]
-
-
-def node_runback_params(state: NodeState | None) -> tuple[float | None, float | None]:
-    """Return ``(runback_temp, runback_time_min)`` for a runback activation.
-
-    The app uses ``extra_options.default_runback_temp`` and falls back to the
-    current ``status.stemp`` for the temperature; the duration uses
-    ``extra_options.boost_time`` (the app's runback default source) or the
-    shared default. Values are returned in the node's own scale.
-    """
-    extra = node_extra_options(state)
-    temp_value: object = extra.get("default_runback_temp")
-    if temp_value is not None:
-        temperature = _extra_temp_to_node_units(state, temp_value)
-    elif state is not None:
-        temperature = parse_number_or_none(state.status.get("stemp"))
-    else:
-        temperature = None
-    minutes = parse_number_or_none(extra.get("boost_time", DEFAULT_BOOST_TIME))
-    return temperature, minutes
-
-
-def node_runback_limits(
-    state: NodeState | None,
-) -> tuple[float | None, float | None]:
-    """Return the node's runback ``(min_temp, max_temp)`` in node units.
-
-    The app's lower bound is the node's frost temperature (or its setback
-    temperature on nodes that expose setback); the upper bound is
-    ``max_runback_temp`` from the setup/extra options, clamped by the global
-    limit in the entity. Missing values leave the entity's default bound.
-    """
-    if state is None:
-        return None, None
-    status = state.status
-    extra = node_extra_options(state)
-    # The app prefers the setback temperature where that mode exists; the
-    # setup field is the practical marker we can observe.
-    min_raw = extra.get("setback_temp", state.setup.get("setback_temp"))
-    if min_raw is not None:
-        min_temp = _extra_temp_to_node_units(state, min_raw)
-    else:
-        min_temp = parse_number_or_none(status.get("ice_temp"))
-    max_raw = extra.get("max_runback_temp")
-    if max_raw is not None:
-        max_temp = _extra_temp_to_node_units(state, max_raw)
-    else:
-        max_temp = parse_number_or_none(state.setup.get("max_runback_temp"))
-    return min_temp, max_temp

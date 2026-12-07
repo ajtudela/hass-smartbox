@@ -17,7 +17,7 @@ try:
 except ModuleNotFoundError as ex:  # pragma: no cover - developer setup only
     msg = (
         "The integration needs the smartbox 3.3 library. Run "
-        "`uv sync --all-extras --dev` (installs smartbox==3.3.0rc2) or "
+        "`uv sync --all-extras --dev` (installs smartbox==3.3.0rc3) or "
         "tools/dev_install_library.sh for a sibling checkout."
     )
     raise RuntimeError(msg) from ex
@@ -298,9 +298,9 @@ def _identity_client_seams(mock_smartbox: MockSmartbox, router: _WriteRouter):
 def _new_stack_seams():
     """Seam patches that let the REAL new-stack builder run offline.
 
-    The token grant returns a fake bundle, the capability probe
-    succeeds, and the transport is a FakeTransport (run() parks like
-    the real one; close() releases it).
+    The token grant returns a fake bundle and the transport is a FakeTransport
+    (run() parks like the real one; close() releases it). The session itself
+    opens no probe socket; the fake transport is the only supervisor.
     """
     return (
         patch(
@@ -308,11 +308,7 @@ def _new_stack_seams():
             new=AsyncMock(return_value=_stub_token_bundle()),
         ),
         patch(
-            "custom_components.smartbox.check_ws_user_support",
-            new=AsyncMock(),
-        ),
-        patch(
-            "custom_components.smartbox.WsUserTransport",
+            "smartbox.session.session.ws_user_transport",
             _stub_transport,
         ),
     )

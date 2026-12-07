@@ -39,6 +39,7 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
+from smartbox.device import BOOST_TIME_MAX, BOOST_TIME_MIN
 from smartbox.protocol.errors import AuthError, SmartboxError, TransportUnavailableError
 from smartbox.protocol.writes import VALID_BOOST_MODES
 
@@ -556,7 +557,7 @@ _BOOST_MODE_SCHEMA = vol.Schema(
         vol.Optional("mode"): vol.In(VALID_BOOST_MODES),
         vol.Optional(ATTR_TEMPERATURE): vol.Coerce(float),
         vol.Optional(ATTR_DURATION): vol.All(
-            vol.Coerce(int), vol.Range(min=1, max=1440)
+            vol.Coerce(int), vol.Range(min=BOOST_TIME_MIN, max=BOOST_TIME_MAX)
         ),
         **cv.ENTITY_SERVICE_FIELDS,
     }
@@ -567,7 +568,8 @@ _BOOST_PARAMS_SCHEMA = vol.All(
         {
             vol.Optional(ATTR_TEMPERATURE): vol.Coerce(float),
             vol.Optional(ATTR_DURATION): vol.All(
-                vol.Coerce(int), vol.Range(min=60, max=1440)
+                vol.Coerce(int),
+                vol.Range(min=BOOST_TIME_MIN, max=BOOST_TIME_MAX),
             ),
             **cv.ENTITY_SERVICE_FIELDS,
         },
