@@ -42,4 +42,4 @@ def test_smartbox_library_pins_agree():
         for text in texts
         for match in re.findall(r"smartbox((?:>=|==)[0-9][\w.]*(?:,<\d[\w.]*)?)", text)
     }
-    assert specs == {"==3.3.0rc3"}, specs
+    assert specs == {"==3.3.0rc4"}, specs

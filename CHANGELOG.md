@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.3.0-rc.4 (2026-12-08)
+
+### Fixed
+
+- Helki heater nodes on firmware 1.7+ now use the integer lock payload and
+  expose the Off / Local lock / Remote lock select; HJM `0132` fw 1.8 units
+  previously received a boolean write that the controller ignored.
+
+### Dependencies
+
+- Pin the library release `smartbox==3.3.0rc4`; it carries the Helki fw-1.7
+  integer lock payload.
+
 ## 3.3.0-rc.3 (2026-12-07)
 
 ### Fixed

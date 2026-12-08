@@ -56,7 +56,7 @@ If **Smartbox** does not appear yet, the catalog may still be updating. HACS use
 1. Open your Home Assistant configuration directory (where `configuration.yaml` lives).
 1. Create `custom_components/` if it does not exist.
 1. Copy the **whole** `custom_components/smartbox/` directory from this repository (or the release archive) into it, preserving `brand/`, `translations/`, `frontend/`, and the JSON/YAML files. The `frontend/` directory carries the bundled program card; the integration serves it automatically, so there is no separate Lovelace resource or HACS plugin to install.
-1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox==3.3.0rc3"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release candidate pairs with the published `smartbox` release candidate that carries the 3.3 device package.
+1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox==3.3.0rc4"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release candidate pairs with the published `smartbox` release candidate that carries the 3.3 device package.
 1. Restart Home Assistant
 1. Hard-refresh the browser (`Ctrl+Shift+R` / `Cmd+Shift+R`) after the restart or an upgrade, so the new frontend module is loaded.
 
@@ -497,7 +497,7 @@ See the [Home Assistant logger docs] for how to view the actual logs. Please fil
 ## Development / live probing
 
 > [!IMPORTANT]
-> This release candidate pins `smartbox==3.3.0rc3`, so a fresh
+> This release candidate pins `smartbox==3.3.0rc4`, so a fresh
 > `uv sync --all-extras --dev` installs the published RC. To develop against
 > local library changes, run `tools/dev_install_library.sh` after syncing (it
 > installs `../smartbox` editable; override with `SMARTBOX_LIB=/path`).
