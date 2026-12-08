@@ -811,10 +811,12 @@ def test_firmware_only_changes_the_decoded_lock_and_storage_profile_gates() -> N
         if lock_kind(CODES[code].node_type, _pid(code), "1.6.0")
         != lock_kind(CODES[code].node_type, _pid(code), "1.9")
     }
-    assert changed == {"1D"}
+    assert changed == {"1D", "32", "33", "35", "36", "38"}
     assert lock_kind("htr", _pid("1D"), "1.6.0") == "bool"
     super_lock = {"factory_options": {"super_lock_available": True}}
     for code in ("32", "33", "35", "36", "38"):
+        assert lock_kind("htr", _pid(code), "1.6.0") == "bool"
+        assert lock_kind("htr", _pid(code), "1.9") == "int"
         assert lock_kind("htr", _pid(code), "1.6.0", super_lock) == "int"
         assert lock_kind("htr", _pid(code), "1.9", super_lock) == "int"
 

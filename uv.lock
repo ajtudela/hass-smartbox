@@ -1300,7 +1300,7 @@ wheels = [
 
 [[package]]
 name = "hass-smartbox"
-version = "3.3.0rc3"
+version = "3.3.0rc4"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -1330,7 +1330,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3,<4" },
     { name = "homeassistant", specifier = ">=2026.5.0" },
-    { name = "smartbox", specifier = "==3.3.0rc3" },
+    { name = "smartbox", specifier = "==3.3.0rc4" },
 ]
 
 [package.metadata.requires-dev]
@@ -3128,14 +3128,14 @@ wheels = [
 
 [[package]]
 name = "smartbox"
-version = "3.3.0rc3"
+version = "3.3.0rc4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/80/49563ff4fa4375805f7c69b803adb2552e29c25fdc64d59c5cd163d8cad0/smartbox-3.3.0rc3.tar.gz", hash = "sha256:8794f44852ec0948ec011dd3a07210c6d41f10f40b332f76e6841119a33f737f", size = 335686, upload-time = "2026-12-07T22:11:32.287Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e3/96/95adec88b9c8240d92d122c6fd5a9e596afa2f69ffe612663e7839b869d9/smartbox-3.3.0rc4.tar.gz", hash = "sha256:134a1b69494eedd364fc44b336eb630e8ab8c5cc67976790a318a9fd082fd3d2", size = 335960, upload-time = "2026-12-08T13:28:22.621Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/12/3c/19f429257d6df72ac4d93df6be4b2cf738bcf66c131e2a8623bf0669f5fa/smartbox-3.3.0rc3-py3-none-any.whl", hash = "sha256:8a61f67711cbc0563ef97d0392ad695817b695173c157b5d2932ed0a3a816d66", size = 197041, upload-time = "2026-12-07T22:11:31.068Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/f2/33c2d1e4ea385064aba2135d6a3df21d0b974dd76cf4090b4a7b8b936e8a/smartbox-3.3.0rc4-py3-none-any.whl", hash = "sha256:0dd840a3643b319f556f2508fda37980f855651ecdec5c6833973685d3d6df14", size = 197137, upload-time = "2026-12-08T13:28:21.229Z" },
 ]
 
 [[package]]
