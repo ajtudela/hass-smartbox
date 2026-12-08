@@ -52,7 +52,7 @@ def test_hjm_helki_wifi_family() -> None:
         )
         == "int"
     )
-    assert lock_kind("htr", "0132", "1.8.0") == "bool"
+    assert lock_kind("htr", "0132", "1.8.0") == "int"
     assert limits.boost_max_minutes == 1440
 
 
@@ -78,14 +78,15 @@ def test_haverland_lock_kinds_follow_the_controller():
         assert lock_kind("htr", pid, "1.9") == "int"
 
 
-def test_helki_lock_follows_super_lock_available() -> None:
-    """The Helki/Lhz heater payload is integer only with super_lock_available."""
+def test_helki_lock_follows_firmware_and_super_lock() -> None:
+    """The Helki/Lhz heater payload is integer from fw 1.7 or with super lock."""
     flag = {"factory_options": {"super_lock_available": True}}
     for code in ("0132", "0133", "0135", "0136", "0138"):
         assert lock_kind("htr", code, "1.6.0", flag) == "int"
         assert lock_kind("htr", code, "1.9", flag) == "int"
-        assert lock_kind("htr", code, "1.9") == "bool"
-        assert lock_kind("htr", code, "1.9", {"factory_options": {}}) == "bool"
+        assert lock_kind("htr", code, "1.6.0") == "bool"
+        assert lock_kind("htr", code, "1.9") == "int"
+        assert lock_kind("htr", code, "1.9", {"factory_options": {}}) == "int"
 
 
 def test_helki_storage_profiles_follow_firmware() -> None:

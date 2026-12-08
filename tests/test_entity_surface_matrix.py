@@ -472,7 +472,7 @@ CASES = [
         id="helki-0132",
     ),
     pytest.param(
-        "helki_0132_bool_lock",
+        "helki_0132_fw_lock",
         _node(
             "htr",
             "01320000",
@@ -506,15 +506,14 @@ CASES = [
             ],
             "switch": [
                 "boost",
-                "lock",
                 "max_temperature_limit",
                 "true_radiant",
                 "window_mode",
             ],
-            "select": ["duty_limit"],
+            "select": ["duty_limit", "lock_mode"],
             "binary_sensor": ["window_detection"],
         },
-        id="helki-0132-bool-lock",
+        id="helki-0132-fw-lock",
     ),
     pytest.param(
         "tevolve_011A",
@@ -1455,7 +1454,7 @@ SNAPSHOTS = {
         "select.lock_mode": {"options": ["Off", "Local lock", "Remote lock"]},
         "binary_sensor.window_detection": {"device_class": "window"},
     },
-    "helki-0132-bool-lock": {
+    "helki-0132-fw-lock": {
         "climate.thermostat": {
             "hvac_modes": ["heat", "auto", "off"],
             "preset_modes": ["away", "boost", "home"],
@@ -1541,9 +1540,9 @@ SNAPSHOTS = {
         "switch.window_mode": {"entity_category": "config", "state": False},
         "switch.true_radiant": {"entity_category": "config", "state": False},
         "switch.boost": {"entity_category": "config", "state": False},
-        "switch.lock": {"entity_category": "config", "state": False},
         "switch.max_temperature_limit": {"entity_category": "config", "state": True},
         "select.duty_limit": {"options": ["Off", "LST", "Baby Care"], "state": "Off"},
+        "select.lock_mode": {"options": ["Off", "Local lock", "Remote lock"]},
         "binary_sensor.window_detection": {"device_class": "window"},
     },
     "tevolve-011A": {
