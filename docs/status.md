@@ -2,9 +2,9 @@
 
 > **Role.** The short, curated record of what is in flight: current work, post-release watch, and the open items that wait on hardware or on a decision. Long-lived facts live in the code and the other `docs/` files; completed work lives in git. Release history and CI status live in `CHANGELOG.md`, tags/releases and GitHub Actions; they do not belong here.
 
-*Updated 2026-12-07. Keep this a 90-second read and prune entries as they close.*
+*Updated 2026-12-14. Keep this a 90-second read and prune entries as they close.*
 
-## Device-semantics migration (landed on branch)
+## Device-semantics migration (released in 3.3.0)
 
 - Preservation branches: `preserve/pre-migration-2026-11-23` in both repos
   (commit `e3b927d` integration, `cfc6491` library). The migration branch is
@@ -16,15 +16,15 @@
 - Validation baseline: reviewed product-code fixture (51 codes), per-unit
   entity-registry/diagnostics goldens, service snapshot, activation
   request-shape matrix, and per-surface attribute/state snapshots.
-  Integration suite: 1728 passed, 6 skipped; library: 1536 passed. The
-  published `3.3.0rc4` library keeps the reviewed matrices; the
+  Integration suite: 1728 passed, 6 skipped; library: 1537 passed. The
+  published `3.3.0` library keeps the reviewed matrices; the
   pre-migration differential oracle is retired.
-- Library RC `3.3.0rc4` is published on PyPI and as the `v3.3.0rc4` GitHub
-  pre-release, with the session/device composition API, the Elnur E2
-  (20/25) health gates and the Helki fw-1.7 lock payload. The integration
-  pins `smartbox==3.3.0rc4`, its `uv.lock` resolves that release, and the
-  branch is the `3.3.0-rc.4` RC; the integration tag and HACS
-  pre-release are the remaining step.
+- Library `3.3.0` is published on PyPI and as the `v3.3.0` GitHub release,
+  with the session/device composition API, the Elnur E2 (20/25) health gates
+  and the Helki fw-1.7 lock payload. The integration pins
+  `smartbox>=3.3.0,<3.4.0`, its `uv.lock` resolves that release, and the
+  release branch is `release/3.3.0`; the integration tag and HACS release
+  follow.
 - Session/catalog ownership model: the library `smartbox.session` now owns
   discovery, the catalog, the client/transport lifecycle and the write facade.
   The integration and app read the catalog projections and write through
@@ -34,8 +34,8 @@
 
 ## Release state
 
-- Library `3.2.1` and integration `3.2.1` remain the current stable releases; `3.3.0rc4` (library) and `3.3.0-rc.4` (integration) are the in-flight release candidates.
-- On the 3.3.0-rc.4 branch:
+- Library `3.3.0` is the current stable release; integration `3.2.1` is the previous stable, with `3.3.0` in preparation on `release/3.3.0`.
+- In 3.3.0:
   - Per-controller setpoint and programme ranges from the decoded 2.54.2 table (`smartbox.device.profile`), applied to climate, programme numbers, max-limit and boost numbers, and the programme sanitizer. The Tevolve WiFi/towel-rail rows, Ferroli 4D, factory-default 0D/18/24/43 and the unknown-acm HelkiStorage fallback now match the factory.
   - Controller-specific schedule catalogues: base three-profile, Helki/Haverland four-profile with OFF, and htr_mod off-first. The schedule sensor and program card accept a 24- or 48-slot day and render/edit the OFF slot; 48-slot storage is live-confirmed. THM code 28 gets the heater catalogue and surface; 04/09/0F keep the thermostat `{m,t}` shape.
   - Integer child-lock families expose an Off / Local lock / Remote lock select; boolean families keep the switch. Helki/Lhz heater nodes take the integer select from fw 1.7 (the app's quick-lock `setLock`) or with `factory_options.super_lock_available` (the settings keyboard row); Haverland 1D joins at fw 1.7, 47 stays integer, and 43/0D/18 stay boolean.
@@ -44,11 +44,11 @@
   - Tevolve EASY/RUNBACK switches (blind implementation from the decoded app; live hardware still needed). RUNBACK is withheld on full-boost WiFi/ATC until its `/boost_mode` parameters are modelled; SETBACK remains open.
   - Lost-at-discovery nodes keep their programme-temperature numbers; the gate uses the controller catalogue instead of transient status keys. Schedule options and runtime storage/boost/lock/limit decisions use a late version PID. Entity creation still uses discovery; a PID first seen later schedules one automatic entry reload to add/remove entities.
   - Water storage in the combined extra-energy modes resolves ON to AUTO (AUTO/OFF); EXTRA_ENERGY_USAGE keeps HEAT/OFF. ATC 4C/4D use the WiFi integer lock. THM 28 with NO_PROBES hides temperature control, profile numbers, boost/EASY/RUNBACK, away/control-mode/window/true-radiant settings and the generic heater schedule, and rejects direct temperature writes. Fixed-time boost has no parameter numbers on Haverland 17/1D/47; config-less storage/LhzRelay/Tevolve triac keep them.
-  - The integration targets library `3.3.0rc4` (`uv.lock` resolves the
+  - The integration targets library `3.3.0` (`uv.lock` resolves the
     published wheel), which adds the capability aggregate, `NodeView`, boost
     planning, the schedule/setpoint rules, domain `SessionWrites`, the Helki
     fw-1.7 lock payload, and checks carried inside `Capabilities`. The pin is
-    `3.3.0-rc.4` / `smartbox==3.3.0rc4`; the tag and HACS pre-release follow.
+    `3.3.0` / `smartbox>=3.3.0,<3.4.0`; the tag and HACS release follow.
     The adapter's translation layer is in place.
   - Wire facts now come from `smartbox.device`: `NodeView` for the state
     accessors, the HA-facing `mapping.py` wrappers over the library rules (target temperature, htr_mod
@@ -57,7 +57,7 @@
     existing `boost_*`/`runback_*` translation keys. The adapter keeps the HA
     enums and the write-intent composition; the pin moves after the library
     release.
-  - htr_mod AUTO follows the device: the climate target and the schedule-sensor state report `selected_temp` when the status carries it, and fall back to the programme slot at the local time otherwise (the vendor app inherits the programme lookup). An AUTO OFF slot reports `OFF` as the action with the mode still `AUTO`. The #66 reporter confirmed the 3.3.0-rc1 setpoints; the rc.2 ask is to confirm the AUTO target and schedule state track the heater's phase.
+  - htr_mod AUTO follows the device: the climate target and the schedule-sensor state report `selected_temp` when the status carries it, and fall back to the programme slot at the local time otherwise (the vendor app inherits the programme lookup). An AUTO OFF slot reports `OFF` as the action with the mode still `AUTO`. The #66 reporter confirmed the 3.3.0 setpoints; the open ask is to confirm the AUTO target and schedule state track the heater's phase.
   - Elnur storage UI-mode choices follow the product (`14`: classic combined/accumulator; `20/25`: Ecombi/classic combined; water `2A`: no setting), and the setting is hidden while the unit is in ECOMBI. Haverland WiFi `1D/47` BOOST is present whenever `boost_config` is not the fixed-time value 1, and at config 3 its activation uses `/boost_mode` with the fixed-time mode.
   - Live Elnur confirmation (2026-12-07, Vasily/elnur_gabarron): `api-elnur` login and `ws_user` connect; two `0b20` storage nodes; state, charge and setpoints match the app; a comfort setpoint reached the heater in ~1 s and both integrations coexisted. His REST status/setup carries `pcb_temp`, `error_code`, `heating`, `offset` and `power_level_limit` 3/1; rc3 exposes the E2 (20/25) diagnostics as disabled-by-default entities. His screenshots confirm the entry layout: one 5-entity box plus two 17-entity `0b20` storage nodes (fw 1.4), with charge/target/schedule/climate state matching the app. The rc2 `DeviceInfo.update()` warning is fixed by the rc3 dataclass path.
   - Schedule writes reject profile indexes outside the controller catalogue; malformed temperature/duty/power/charge values read as unknown; legacy PIDs omit `extra_options` from setup POSTs; invited accounts work in the CLI.
@@ -67,7 +67,7 @@
 ## Post-release watch
 
 - Watch issue reports from fork users and the upstream thread.
-- After 3.3.0-rc.4: confirm the integer-lock select replaces the old switch without an orphan, the programme-temperature numbers survive a lost-at-discovery reload, and the new controller ranges match the app on one unit per family. Confirm the new storage status indicators/activity on one Elnur unit per family; the controller facts now live in `smartbox.device`.
+- After 3.3.0: confirm the integer-lock select replaces the old switch without an orphan, the programme-temperature numbers survive a lost-at-discovery reload, and the new controller ranges match the app on one unit per family. Confirm the new storage status indicators/activity on one Elnur unit per family; the controller facts now live in `smartbox.device`.
 - Storage indicators are app-decoded: `using_extra_nrg` (Extra Energy Active on `20`/`25`/`2A`), `venting` (raw Fan flag on Elnur `25`), `ventilation` (Ventilation on Helki `1C`/`2E` with the capability), `heating` (Heating resistor on Helki `1C`/`2E` with `resistor_available`), `setup.power_level_limit` (Power Level Limit on `20`/`25`) and `true_radiant_active` where the capability is advertised. All are diagnostic and disabled by default. Confirm the values on one unit per family, including the Helki resistor flag. The Elnur `20` live report supplied the `pcb_temp`/`error_code`/`offset` evidence the decoded apps do not carry; codes `14`/`2A` still need a sample. Check whether a unit reports `true_radiant_active` without `factory_options.true_radiant_available` (the app gates on the field, the integration uses the capability as a static proxy).
 - After 3.2.1: the boxless reporter to confirm the power-limit entities and priority select stay gone, and watch reports on the Power Limit Factor select. A stored value outside its presets reads as unknown in HA; the app's heater card shows `"<value> %"`, while its settings select is blank.
 - After 3.2.0: htr_mod reporters (#66) and the accumulator reporter (#54) to confirm what the maintainer's units cannot; acm users to confirm the integer `locked` surface. The Elnur idle screenshot shows `Power: 0 W` with `Charging: Not charging` (expected); #54 still needs a charging-state capture or a `node-power --probe` read on `acm`.
@@ -94,10 +94,6 @@
 Record results in `docs/api-contract.md` §7 as they are worked.
 
 ## Pending decisions
-
-- Device-semantics extraction: the design is in `docs/ARCHITECTURE.md` and the
-  change recipe is in `CONTRIBUTING.md`; the branch is ready except for the
-  3.3.0 delivery method and the integration pin.
 
 - Minimum Home Assistant: 2026.5.0 is the supported floor; `tox -e min` (CI job `minimum-home-assistant`) pins the harness that exercises it.
 - Marketplace/HACS metadata: the 2026.11 release replaces HACS with Marketplace. The repository metadata and HACS Action are unchanged at the 2026.5 baseline; revisit when 2026.11 becomes the minimum.
