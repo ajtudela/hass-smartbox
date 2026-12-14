@@ -51,7 +51,7 @@ For how the code is structured — the layer rules, the repository map and the t
 
 ```
 uv sync --all-extras --dev
-# The integration pins smartbox==3.3.0rc4; install the sibling checkout over
+# The integration pins smartbox>=3.3.0,<3.4.0; install the sibling checkout over
 # the PyPI copy only when developing against local library changes.
 tools/dev_install_library.sh
 .venv/bin/python -m pytest -q
