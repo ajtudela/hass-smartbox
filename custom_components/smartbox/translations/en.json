@@ -497,7 +497,7 @@
   "issues": {
     "ws_user_flapping": {
       "title": "Smartbox websocket endpoint keeps disappearing",
-      "description": "The ws_user endpoint keeps rejecting or disappearing ({error}). The integration re-probes it in place with a capped backoff, so a backend that starts serving again is picked up without a reload. If the endpoint never comes back, the host may not serve ws_user (check the vendor app's Version menu); this version does not support socket_io-only hosts."
+      "description": "The ws_user endpoint keeps rejecting or disappearing ({error}). The integration re-probes it in place with a capped backoff, so a backend that starts serving again is picked up without a reload. If the endpoint never comes back, the host may not serve ws_user (check the vendor app's Version menu)."
     },
     "node_added": {
       "title": "New Smartbox heaters detected",

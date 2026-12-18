@@ -497,7 +497,7 @@
   "issues": {
     "ws_user_flapping": {
       "title": "Le point de connexion websocket Smartbox disparaît sans cesse",
-      "description": "Le point de connexion ws_user continue d'être rejeté ou de disparaître ({error}). L'intégration le resonde avec un backoff plafonné, de sorte qu'un backend qui redevient disponible est repris sans rechargement. Si le point de connexion ne revient jamais, l'hôte ne sert peut-être pas ws_user (vérifiez le menu Version de l'application du vendeur) ; cette version ne prend pas en charge les hôtes socket_io uniquement."
+      "description": "Le point de connexion ws_user continue d'être rejeté ou de disparaître ({error}). L'intégration le resonde avec un backoff plafonné, de sorte qu'un backend qui redevient disponible est repris sans rechargement. Si le point de connexion ne revient jamais, l'hôte ne sert peut-être pas ws_user (vérifiez le menu Version de l'application du vendeur)."
     },
     "node_added": {
       "title": "Nouveaux radiateurs Smartbox détectés",

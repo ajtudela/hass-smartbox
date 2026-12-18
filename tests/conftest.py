@@ -17,7 +17,7 @@ try:
 except ModuleNotFoundError as ex:  # pragma: no cover - developer setup only
     msg = (
         "The integration needs the smartbox 3.3 library. Run "
-        "`uv sync --all-extras --dev` (installs smartbox>=3.3.0,<3.4.0) or "
+        "`uv sync --all-extras --dev` (installs smartbox>=3.3.1,<3.4.0) or "
         "tools/dev_install_library.sh for a sibling checkout."
     )
     raise RuntimeError(msg) from ex

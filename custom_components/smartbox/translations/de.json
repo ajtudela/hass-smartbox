@@ -497,7 +497,7 @@
   "issues": {
     "ws_user_flapping": {
       "title": "Der Smartbox-Websocket-Endpunkt verschwindet immer wieder",
-      "description": "Der ws_user-Endpunkt wird weiterhin abgelehnt oder verschwindet ({error}). Die Integration prüft ihn mit begrenztem Backoff erneut, sodass ein wieder erreichbares Backend ohne Neuladen übernommen wird. Kommt der Endpunkt nie zurück, stellt der Host ws_user möglicherweise nicht bereit (prüfe das Version-Menü der Hersteller-App); diese Version unterstützt keine reinen socket_io-Hosts."
+      "description": "Der ws_user-Endpunkt wird weiterhin abgelehnt oder verschwindet ({error}). Die Integration prüft ihn mit begrenztem Backoff erneut, sodass ein wieder erreichbares Backend ohne Neuladen übernommen wird. Kommt der Endpunkt nie zurück, stellt der Host ws_user möglicherweise nicht bereit (prüfe das Version-Menü der Hersteller-App)."
     },
     "node_added": {
       "title": "Neue Smartbox-Heizgeräte erkannt",

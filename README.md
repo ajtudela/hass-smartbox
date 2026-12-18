@@ -1,10 +1,12 @@
 # hass-smartbox
+<!-- ha-marketplace:exclude-start -->
 ![hassfest](https://github.com/ajtudela/hass-smartbox/workflows/Validate%20with%20hassfest/badge.svg)
 [![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration)
 [![codecov](https://codecov.io/gh/ajtudela/hass-smartbox/branch/main/graph/badge.svg)](https://codecov.io/gh/ajtudela/hass-smartbox)
 [![Total downloads](https://img.shields.io/github/downloads/ajtudela/hass-smartbox/total)](https://github.com/ajtudela/hass-smartbox/releases)
 [![Downloads of latest version (latest by SemVer)](https://img.shields.io/github/downloads/ajtudela/hass-smartbox/latest/total?sort=semver)](https://github.com/ajtudela/hass-smartbox/releases/latest)
 [![Current version](https://img.shields.io/github/v/release/ajtudela/hass-smartbox)](https://github.com/ajtudela/hass-smartbox/releases/latest)
+<!-- ha-marketplace:exclude-end -->
 
 
 Home Assistant integration for Haverland, Ducasa (Ducaheat) and other brands' heating smartboxes.
@@ -13,32 +15,33 @@ Home Assistant integration for Haverland, Ducasa (Ducaheat) and other brands' he
 
 * Home Assistant **2026.5.0 or newer**.
 * A Smartbox account with one of the [supported resellers](#supported-resellers).
-* [HACS](https://hacs.xyz/) for the recommended installation; the manual route works without it.
+* The Home Assistant Marketplace (2026.11+) or HACS for installation; the manual route works without either.
 
 ## Supported resellers
 
-The setup flow offers these providers. The link identifies the brand/account; most providers dial the shared API host (`users-api.helki.com`), Elnur dials `api-elnur.helki.com`, and the legacy EHC app stays on its own host, so the link is not the integration's endpoint. Several names share a tenant/backend with another brand, as noted.
+The setup flow offers these providers. The link identifies the brand/account; most providers dial the shared API host (`users-api.helki.com`), while Elnur dials its own `api-elnur.helki.com`, so the link is not the integration's endpoint. Several names share a tenant/backend with another brand, as noted.
 
 | Brand | Provider link | Notes |
 |---|---|---|
 | Helki | https://app.helki.com/ | Generic Helki/Smartbox account |
 | Lucht LHZ | https://smartcontrol.lucht-lhz.de/ | |
-| Electric Heating Company | https://control.electric-heatingcompany.co.uk/ | Legacy socket.io web app on `api-ehc.helki.com` (2025-11-28; 3.x unverified) |
+| Electric Heating Company | https://control.electric-heatingcompany.co.uk/ | `ws_user` app |
 | Climastar | https://avantwifi.climastar.es/ | |
 | Perry | https://te.perryhome.it/ | Selectable; live login unverified |
-| Elnur | https://remotecontrol.elnur.es/ | Own API host `api-elnur.helki.com`; ws_user app (2026-10-30) |
+| Elnur | https://remotecontrol.elnur.es/ | Own API host `api-elnur.helki.com`; `ws_user` app |
 | Valderoma | https://wifi.valderoma.fr/ | Shares the Climastar tenant |
 | iHeat Control | https://app.iheatcontrol.com/ | Shares the Electrorad tenant |
 | HJM | https://api.calorhjm.com/ | Configured brand link |
-| Electrorad | https://app.controls-electrorad.co.uk/ | ws_user app; migrated from socket.io (2026-11-06) |
+| Electrorad | https://app.controls-electrorad.co.uk/ | `ws_user` app |
 | Haverland | https://i2control.haverland.com/ | |
 | Tevolve | https://tevolve.termoweb.net/ | Selectable; live login unverified |
 | Ducasa (Ducaheat) | https://ducaheat.termoweb.net/ | Shares the Tevolve tenant (serial 15); live login unverified |
 | Technotherm | https://ttiapp.technotherm.com/ | Shares the Lucht LHZ tenant |
 | SmartControl | https://app.smart-control.eu/ | Shares the Lucht LHZ tenant |
 
-Accounts whose backend only serves the retired `socket_io` transport need 2.6.x; the 3.0 line requires `ws_user`. The public web-app check above is a hint: fourteen provider apps ship the `ws_user` client, while the EHC public app remains legacy `socket.io` (2026-11-25 audit). The config flow's one-shot check is authoritative for an individual account — if it reports `unsupported`, stay on 2.6.x. Normal entry setup opens only the supervised socket. See the websocket warning below.
+The 3.x line requires `ws_user`. All listed provider apps ship the `ws_user` client, and the config flow's one-shot check is authoritative for an individual account — if it reports `unsupported`, the host does not serve `ws_user`. Normal entry setup opens only the supervised socket. See the websocket warning below.
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
 ### Using the Marketplace or HACS (Recommended)
@@ -56,7 +59,7 @@ If **Smartbox** does not appear yet, the catalog may still be updating. HACS use
 1. Open your Home Assistant configuration directory (where `configuration.yaml` lives).
 1. Create `custom_components/` if it does not exist.
 1. Copy the **whole** `custom_components/smartbox/` directory from this repository (or the release archive) into it, preserving `brand/`, `translations/`, `frontend/`, and the JSON/YAML files. The `frontend/` directory carries the bundled program card; the integration serves it automatically, so there is no separate Lovelace resource or HACS plugin to install.
-1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox>=3.3.0,<3.4.0"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release pairs with the published `smartbox` release that carries the 3.3 device package.
+1. Install the matching `smartbox` library in the Home Assistant Python environment: `pip install "smartbox>=3.3.1,<3.4.0"`. HACS/HA installs this requirement automatically; manual installs need it explicitly. This release pairs with the published `smartbox` release that carries the 3.3 device package.
 1. Restart Home Assistant
 1. Hard-refresh the browser (`Ctrl+Shift+R` / `Cmd+Shift+R`) after the restart or an upgrade, so the new frontend module is loaded.
 
@@ -71,6 +74,7 @@ If **Smartbox** does not appear yet, the catalog may still be updating. HACS use
 1. Remove the Smartbox entry in **Settings → Devices & services**.
 1. Remove the custom repository and the integration in HACS (if installed that way), or delete `custom_components/smartbox/` for a manual install.
 1. Restart Home Assistant.
+<!-- ha-marketplace:exclude-end -->
 
 
 ## Configuration
@@ -123,10 +127,10 @@ reconfigure and entry removal clear the stored bundle. Diagnostics expose
 
 ### Websocket transport
 
-Status updates arrive over the `ws_user` channel (the vendor web apps' transport): ONE connection for the whole account. A client-side 60-second heartbeat, alongside the proxy's own PINGs, supervises the session — the periodic "Server has stopped communicating" aborts of the legacy per-device `socket_io` transport disappear. The server cuts the socket at the access token's 4-hour expiry (~4-second outage while it reconnects with a fresh token); that is the steady state, by design.
+Status updates arrive over the `ws_user` channel (the vendor web apps' transport): ONE connection for the whole account. A client-side 60-second heartbeat, alongside the proxy's own PINGs, supervises the session. The server cuts the socket at the access token's 4-hour expiry (~4-second outage while it reconnects with a fresh token); that is the steady state, by design.
 
 > [!WARNING]
-> **BREAKING:** the socket_io fallback is GONE. Most reseller keys dial the shared host (`users-api.helki.com`); Elnur dials `api-elnur.helki.com`. The key selects the tenant's credentials, serial id, referer and API host. The config flow checks `ws_user` once with a fresh token when the account is added, and a host that does not serve it is rejected with an "unsupported" error. Entry setup opens only the supervised socket, so the backend sees one long-lived connection. `ws_user` is live-verified on the shared host; tenant deployments other than the probed one are unverified, not known-bad. Accounts whose backend only serves socket_io must stay on 2.6.x; the legacy EHC public app is the known example (2026-11-15 audit). Electrorad migrated to `ws_user` on 2026-11-06. A transient config-flow failure (5xx or unreachable host) shows the `cannot_connect` form error and can be resubmitted; entry setup retries grant/discovery failures through `ConfigEntryNotReady`. A `ws_user` verdict for an existing entry arrives after setup: the supervised socket's handshake raises the repair issue and the monitor re-probes in place. A transport verdict is never inferred from transient trouble.
+> **Transport requirement:** `ws_user` only. Most reseller keys dial the shared host (`users-api.helki.com`); Elnur dials `api-elnur.helki.com`. The key selects the tenant's credentials, serial id, referer and API host. The config flow checks `ws_user` once with a fresh token when the account is added, and a host that does not serve it is rejected with an "unsupported" error. Entry setup opens only the supervised socket, so the backend sees one long-lived connection. `ws_user` is live-verified on the shared host; tenant deployments other than the probed one are unverified, not known-bad. A transient config-flow failure (5xx or unreachable host) shows the `cannot_connect` form error and can be resubmitted; entry setup retries grant/discovery failures through `ConfigEntryNotReady`. A `ws_user` verdict for an existing entry arrives after setup: the supervised socket's handshake raises the repair issue and the monitor re-probes in place. A transport verdict is never inferred from transient trouble.
 
 The transport is visible in Settings → Devices → diagnostics as `runtime.transport`.
 
@@ -274,7 +278,7 @@ See [Node availability](#node-availability) for what the Unavailable state means
 These are the boundaries of what the integration can do; the linked sections explain the details.
 
 * **Cloud-only.** State and commands travel through the vendor cloud; there is no local or LAN control. Without internet the entities keep their last values until the feed is declared stale and they turn Unavailable. The 4-hour token refresh also cuts the socket for a few seconds (see [Websocket transport](#websocket-transport)).
-* **`ws_user` accounts only.** Accounts whose backend only serves the retired `socket_io` transport must stay on 2.6.x. The config-flow check decides; entry setup opens only the supervised socket. The remaining known example is the legacy EHC public app. Electrorad migrated to `ws_user` (2026-11-06; see [Supported resellers](#supported-resellers)).
+* **`ws_user` required.** The config-flow one-shot check verifies `ws_user`; entry setup opens only the supervised socket. See [Supported resellers](#supported-resellers).
 * **No real-time consumption.** The API exposes hourly counters with a 15–20 minute blind window at the top of each hour, so the total consumption sensor can lag by about an hour and never updates in real time (see [Consumption](#consumption)).
 * **Coarse polling where the wire is silent.** PMO power polls every 60 seconds (configurable), the RTC drift every 5 minutes, and consumption once an hour after the vendor's blind window (with a bounded 15-minute retry when the hour is late). These are the only values that do not arrive by push.
 * **Writes are confirmed, not guaranteed.** A write is applied optimistically and the node turns Unavailable if it does not confirm within the window; the vendor app behaves the same way. The server read-through can also lag several seconds after a successful POST (see [Write confirmation](#write-confirmation)).
@@ -494,10 +498,11 @@ logger:
 
 See the [Home Assistant logger docs] for how to view the actual logs. Please file a [Github issue] with any problems.
 
+<!-- ha-marketplace:exclude-start -->
 ## Development / live probing
 
 > [!IMPORTANT]
-> This release pins `smartbox>=3.3.0,<3.4.0`, so a fresh
+> This release pins `smartbox>=3.3.1,<3.4.0`, so a fresh
 > `uv sync --all-extras --dev` installs the published release. To develop against
 > local library changes, run `tools/dev_install_library.sh` after syncing (it
 > installs `../smartbox` editable; override with `SMARTBOX_LIB=/path`).
@@ -527,6 +532,8 @@ Commands:
 - `... ws [--duration 60] [--heartbeat 60]` — subscribe the ws_user transport; event counts, bounded update previews, transport facts.
 - `... write --dev DEV_ID --node TYPE:ADDR --i-know-this-writes-to-my-heater <op> ...` — the CLI's WriteApi ops (`set_mode`, `set_setpoint`, `engage_modified_auto`, `set_lock`, `set_boost`, `set_boost_mode`, `set_prog_temps`, `set_window_mode`, `set_true_radiant`, `set_away_offset`, `set_max_stemp_limit`, `set_priority`, `set_control_mode`, `set_away`, `set_power_limit`, `set_node_power_limit`, `set_prog`); prints the exact body before sending, then GETs the affected resource (the server's read-through may lag several seconds and show the old value).
 - `... all` — probe + reads (the daily sanity menu).
+<!-- ha-marketplace:exclude-end -->
+
 > [!NOTE]
 > The initial version of this integration was made by [graham33](https://github.com/graham33) but it was not maintained.
 

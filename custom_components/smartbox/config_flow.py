@@ -3,8 +3,8 @@
 Validation runs on the protocol layer: build the AuthConfig from the entry
 data, run one password grant, then the one-shot ``ws_user`` capability probe.
 The UI error mapping is cannot_connect / invalid_auth / unknown, plus
-``unsupported`` for a deterministic probe rejection - there is no socket_io
-fallback, so such a host cannot work.
+``unsupported`` for a deterministic probe rejection - a host that does not
+serve ``ws_user`` cannot work.
 """
 
 import logging

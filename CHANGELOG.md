@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.3.1 (2026-12-19)
 
 ### Changed
 
@@ -11,6 +11,14 @@
   keeping the original target hour across an hour boundary. This replaces the 15-minute sensor poll and the separate
   15-minute statistics backfill, cutting `/samples` calls per node from eight per hour to one normally. Manual
   `update_entity` still reads on demand.
+- The integration now requires `smartbox>=3.3.1,<3.4.0`, aligning EHC with the vendor's 2.69.2 `ws_user` app on the
+  shared `users-api.helki.com` host instead of the legacy `api-ehc.helki.com` host. EHC's legacy `socket.io` app is
+  retired; `ws_user` is its current transport.
+
+### Dependencies
+
+- Refreshed the toolchain lock with `mypy` 2.5.0, `ruff` 0.17.8, `tox` 4.70.0,
+  `types-python-dateutil` 2026.12.18 and `smartbox` 3.3.1.
 
 ## 3.3.0 (2026-12-14)
 

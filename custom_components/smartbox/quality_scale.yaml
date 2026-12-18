@@ -90,10 +90,10 @@ rules:
   docs-known-limitations:
     status: done
     comment: >-
-      README "Known limitations" gathers the cloud dependency, socket_io
-      accounts, consumption lag, polling intervals, write confirmation,
-      capability gates, membership cleanup, vendor-app pairing, the
-      unverified Tevolve login and the Home Assistant floor.
+      README "Known limitations" gathers the cloud dependency, consumption
+      lag, polling intervals, write confirmation, capability gates, membership
+      cleanup, vendor-app pairing, the unverified Tevolve login and the Home
+      Assistant floor.
   docs-supported-devices: done
   docs-supported-functions: done
   docs-troubleshooting: done
