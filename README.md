@@ -87,8 +87,8 @@ You can also specify the following options (although they have reasonable defaul
 #### Consumption history options
 We are currently getting the [consumption](#consumption) of device through the API and we inject it in statistics and TotalConsumption sensor
 * `start` : we will get the last 3 years of consumption and set the option to auto.
-* `auto` : every 15 minutes, we get the last 24 hours.
-* `off` : stop the automatic collect. We will still update the sensor's value every 15 minutes.
+* `auto` : once an hour after the vendor's blind window, we get the last 24 hours (retrying 15 minutes later if the new hour is late).
+* `off` : stop the automatic collect. We still update the sensor's value once an hour after the vendor's blind window.
 
 #### Reseller logo
 By default, each entity has its own icon based on its type. You can activate this option to display the logo of the reseller instead.
@@ -276,7 +276,7 @@ These are the boundaries of what the integration can do; the linked sections exp
 * **Cloud-only.** State and commands travel through the vendor cloud; there is no local or LAN control. Without internet the entities keep their last values until the feed is declared stale and they turn Unavailable. The 4-hour token refresh also cuts the socket for a few seconds (see [Websocket transport](#websocket-transport)).
 * **`ws_user` accounts only.** Accounts whose backend only serves the retired `socket_io` transport must stay on 2.6.x. The config-flow check decides; entry setup opens only the supervised socket. The remaining known example is the legacy EHC public app. Electrorad migrated to `ws_user` (2026-11-06; see [Supported resellers](#supported-resellers)).
 * **No real-time consumption.** The API exposes hourly counters with a 15–20 minute blind window at the top of each hour, so the total consumption sensor can lag by about an hour and never updates in real time (see [Consumption](#consumption)).
-* **Coarse polling where the wire is silent.** PMO power polls every 60 seconds (configurable), the RTC drift every 5 minutes, and consumption every 15 minutes. These are the only values that do not arrive by push.
+* **Coarse polling where the wire is silent.** PMO power polls every 60 seconds (configurable), the RTC drift every 5 minutes, and consumption once an hour after the vendor's blind window (with a bounded 15-minute retry when the hour is late). These are the only values that do not arrive by push.
 * **Writes are confirmed, not guaranteed.** A write is applied optimistically and the node turns Unavailable if it does not confirm within the window; the vendor app behaves the same way. The server read-through can also lag several seconds after a successful POST (see [Write confirmation](#write-confirmation)).
 * **Capability-gated features.** Full-boost/Runback/Advanced boost, `htr_mod` presets, window mode, true radiant and PMO power limits exist only on units that advertise them. The full-boost write path is taken from the vendor app bundle and still awaits live acceptance on a full-boost unit (see [Boost](#heaters-climate)).
 * **Membership cleanup needs confirmation.** A heater or box disappears from Home Assistant only after the account reports it gone in two authoritative reads. A box removed from the account can therefore remain until the next full snapshot (the 4-hour reconnect bound) unless a frame reports it. A member the integration cannot confirm stays until you delete it from its device page. A node that merely lost power is never removed.
@@ -413,7 +413,7 @@ The counters are reported as the device serves them. The vendor app's power-moni
 
 At every beginning of an hour, during around 15/20 minutes, the API do not provide data for the current hour. So we always ask for the last three hours and report the most recent counter in that window, so a missing hour cannot make the consumption drop.
 
-Every 15 minutes, we are updating data sensor with the most recent data. You are able to see the consumption directly into the history graph of the sensor.
+Once an hour after the vendor's blind window, we update the sensor with the most recent data (retrying 15 minutes later if the new hour is still missing). You are able to see the consumption directly into the history graph of the sensor.
 
 But to be sure we ensure the right data to the right hour, we also get the last 24 hours and upsert these data into statistics to avoid time difference and some data drop.
 > [!TIP]

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The total-consumption sensor and the 24-hour statistics backfill now share one hourly read in the :20-:35 window
+  after the hour, once the vendor's sample tail has cleared. Each config entry picks one random phase at load (up to
+  15 minutes) and reuses it for all its nodes, so installations spread across the window instead of hitting the
+  vendor together. A late hour or a failed read retries after 15 minutes, bounded before the next hourly tick and
+  keeping the original target hour across an hour boundary. This replaces the 15-minute sensor poll and the separate
+  15-minute statistics backfill, cutting `/samples` calls per node from eight per hour to one normally. Manual
+  `update_entity` still reads on demand.
+
 ## 3.3.0 (2026-12-14)
 
 A feature release adding thermostat support, storage telemetry and controller-specific controls across the heater,

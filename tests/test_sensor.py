@@ -10,8 +10,9 @@ statistics machinery keeps its recorder assertions.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from datetime import datetime, timedelta
+from datetime import datetime
 import logging
 import time
 from types import SimpleNamespace
@@ -1253,11 +1254,13 @@ def _consumption_sensor(
     """
     runtime = MagicMock()
     runtime.history = HistoryImport(pending, {})
+    runtime.consumption_refresh_lock = asyncio.Lock()
     node = MagicMock()
     node.node_id = node_id
     sensor = TotalConsumptionSensor(node, config_entry, runtime, MagicMock())
     sensor.hass = hass
     sensor.entity_id = "sensor.test_total_consumption"
+    sensor.async_write_ha_state = MagicMock()
     if recorder_available:
         recorder = MagicMock()
         recorder.async_block_till_done = AsyncMock()
@@ -1579,17 +1582,511 @@ async def test_total_consumption_value_follows_samples(
     assert float(hass.states.get(entity_id).state) == 150
 
 
-async def test_platform_scan_interval_is_fifteen_minutes(hass, config_entry):
-    """The platform's HA polling runs on the 15-minute interval.
+async def test_hourly_refresh_writes_the_sensor_state(
+    hass, mock_smartbox, config_entry, recorder_mock
+):
+    """The hourly scheduler publishes the refreshed value to HA's state machine."""
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.OFF,
+        },
+    )
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    await seed_stack(hass, mock_smartbox)
 
-    The energy sensor is the only entity here that uses HA polling (PMO
-    power and box RTC schedule their own ``async_track_time_interval``),
-    and the sensor domain default is 30 s, so losing the constant would
-    multiply its samples reads and recorder queries by 30. The value is
-    pinned here.
+    mock_device = (await mock_smartbox.session.get_devices())[0]
+    mock_node = (await mock_smartbox.session.get_nodes(mock_device["dev_id"]))[0]
+    entity_id = get_sensor_entity_id(mock_node, "total_consumption")
+    entity = hass.data["entity_components"]["sensor"].get_entity(entity_id)
+    samples = [{"t": int(time.time()), "counter": 777}]
+    with (
+        patch.object(entity, "_get_samples", AsyncMock(return_value=samples)),
+        patch.object(entity, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(entity, "_schedule_next_refresh"),
+    ):
+        await entity._async_hourly_refresh()
+
+    assert float(hass.states.get(entity_id).state) == 777
+
+
+def test_consumption_sensor_uses_hourly_scheduler(hass, config_entry):
+    """The energy sensor schedules its own hourly refresh; HA polling is off.
+
+    The vendor publishes the counter hourly after a 15-20 minute blind window.
+    One aligned read serves the sensor and the last-day statistics upsert.
     """
-    assert timedelta(minutes=15) == sensor_mod.SCAN_INTERVAL
-    assert _consumption_sensor(hass, config_entry).should_poll is True
+    sensor = _consumption_sensor(hass, config_entry)
+    assert sensor.should_poll is False
+
+    top = 1_796_846_400.0
+    assert sensor_mod._next_consumption_refresh(top + 1199) == top + 1200
+    assert sensor_mod._next_consumption_refresh(top + 1200) == top + 4800
+    assert sensor_mod._next_consumption_refresh(top + 1201) == top + 4800
+    assert sensor_mod._next_consumption_refresh(top + 1200, 300) == top + 1500
+    assert sensor_mod._next_consumption_refresh(top + 1500, 300) == top + 5100
+
+
+def test_consumption_refresh_uses_entry_jitter_and_keeps_the_target(hass, config_entry):
+    """One entry jitter is reused hourly; a crossing retry keeps its hour."""
+    top = 1_796_846_400.0
+    sensor = _consumption_sensor(hass, config_entry)
+    sensor._runtime.consumption_refresh_jitter = 300.0
+
+    now = top + 1200
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(
+            sensor_mod, "async_track_point_in_time", return_value=MagicMock()
+        ) as track,
+    ):
+        sensor._schedule_next_refresh()
+    assert sensor._refresh_target_top == top
+    assert track.call_args.args[2] == dt_util.utc_from_timestamp(top + 1500)
+
+    now = top + 3600 + 300
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(
+            sensor_mod, "async_track_point_in_time", return_value=MagicMock()
+        ) as track,
+    ):
+        sensor._schedule_next_refresh(delay=sensor_mod._REFRESH_RETRY_SECONDS)
+    assert sensor._refresh_target_top == top
+    assert track.call_args.args[2] == dt_util.utc_from_timestamp(
+        now + sensor_mod._REFRESH_RETRY_SECONDS
+    )
+
+
+async def test_hourly_refresh_uses_one_read_for_sensor_and_statistics(
+    hass, config_entry
+):
+    """One samples read updates the sensor value and imports the exact rows."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.AUTO,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    samples = [{"t": top, "counter": 150}]
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=samples)) as reads,
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()) as adjust,
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+        patch(
+            "custom_components.smartbox.sensor.async_import_statistics"
+        ) as import_stats,
+    ):
+        await sensor._async_hourly_refresh()
+
+    reads.assert_awaited_once()
+    assert sensor._total_energy == 150.0
+    assert sensor._last_sample_t == top
+    adjust.assert_awaited_once()
+    import_stats.assert_called_once()
+    sensor.async_write_ha_state.assert_called_once()
+    schedule.assert_called_once_with()
+
+
+async def test_hourly_refresh_retries_a_late_hour(hass, config_entry):
+    """A missing completed hour retries 15 minutes later."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.AUTO,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    samples = [{"t": top - 3600, "counter": 140}]
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=samples)) as reads,
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+        patch("custom_components.smartbox.sensor.async_import_statistics"),
+    ):
+        await sensor._async_hourly_refresh()
+
+    reads.assert_awaited_once()
+    assert sensor._last_sample_t == top - 3600
+    assert sensor._refresh_retries == 1
+    schedule.assert_called_once_with(delay=sensor_mod._REFRESH_RETRY_SECONDS)
+
+
+async def test_hourly_refresh_retries_a_failed_read(hass, config_entry):
+    """A failed samples read schedules the same bounded retry."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.AUTO,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(
+            sensor, "_get_samples", AsyncMock(side_effect=SmartboxError("boom"))
+        ),
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+    ):
+        await sensor._async_hourly_refresh()
+
+    assert sensor._samples_ok is False
+    schedule.assert_called_once_with(delay=sensor_mod._REFRESH_RETRY_SECONDS)
+
+
+async def test_hourly_refresh_stops_after_removal(hass, config_entry):
+    """A removed sensor neither reads nor reschedules."""
+    sensor = _consumption_sensor(hass, config_entry)
+    sensor._stop_refresh()
+    with (
+        patch.object(sensor, "_get_samples", AsyncMock()) as reads,
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+    ):
+        await sensor._async_hourly_refresh()
+
+    reads.assert_not_called()
+    sensor.async_write_ha_state.assert_not_called()
+    schedule.assert_not_called()
+
+
+async def test_hourly_refresh_skips_state_write_after_removal(hass, config_entry):
+    """A removal during the refresh prevents the late state write."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.OFF,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+
+    async def stop_during_read(*_args, **_kwargs):
+        sensor._stop_refresh()
+        return [{"t": top, "counter": 150}]
+
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(side_effect=stop_during_read)),
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+    ):
+        await sensor._async_hourly_refresh()
+
+    sensor.async_write_ha_state.assert_not_called()
+    schedule.assert_called_once_with()
+
+
+async def test_hourly_refresh_off_updates_the_sensor_only(hass, config_entry):
+    """History off keeps the sensor current without a statistics import."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.OFF,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    samples = [{"t": top, "counter": 150}]
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=samples)) as reads,
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+        patch(
+            "custom_components.smartbox.sensor.async_import_statistics"
+        ) as import_stats,
+    ):
+        await sensor._async_hourly_refresh()
+
+    reads.assert_awaited_once()
+    assert sensor._total_energy == 150.0
+    import_stats.assert_not_called()
+    schedule.assert_called_once_with()
+
+
+async def test_initial_import_failure_arms_the_retry(hass, config_entry):
+    """A failed background initial import replaces the hourly wait with a retry."""
+    sensor = _consumption_sensor(hass, config_entry)
+    with (
+        patch.object(
+            sensor, "_get_samples", AsyncMock(side_effect=SmartboxError("boom"))
+        ),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+    ):
+        await sensor._async_initial_import()
+
+    assert sensor._samples_ok is False
+    schedule.assert_called_once_with(delay=sensor_mod._REFRESH_RETRY_SECONDS)
+    sensor.async_write_ha_state.assert_called_once()
+
+
+async def test_initial_import_success_keeps_the_hourly_refresh(hass, config_entry):
+    """A successful background import does not arm an extra retry."""
+    sensor = _consumption_sensor(hass, config_entry)
+    with (
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=[])),
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+    ):
+        await sensor._async_initial_import()
+
+    assert sensor._samples_ok is True
+    schedule.assert_not_called()
+    sensor.async_write_ha_state.assert_called_once()
+
+
+async def test_initial_import_skips_state_write_after_removal(hass, config_entry):
+    """A removal during the initial import prevents the late state write."""
+    sensor = _consumption_sensor(hass, config_entry)
+
+    async def stop_during_import():
+        sensor._stop_refresh()
+
+    with (
+        patch.object(
+            sensor, "update_statistics", AsyncMock(side_effect=stop_during_import)
+        ),
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+    ):
+        await sensor._async_initial_import()
+
+    sensor.async_write_ha_state.assert_not_called()
+    schedule.assert_not_called()
+
+
+def test_stopped_sensor_does_not_arm_a_refresh(hass, config_entry):
+    """Once removed, the sensor arms no further timer."""
+    sensor = _consumption_sensor(hass, config_entry)
+    sensor._stop_refresh()
+    with patch.object(sensor_mod, "async_track_point_in_time") as track:
+        sensor._schedule_next_refresh()
+
+    track.assert_not_called()
+    assert sensor._unsub_refresh is None
+
+
+def test_hass_stop_cancels_the_pending_refresh(hass, config_entry):
+    """Shutdown cancels a pending refresh timer."""
+    sensor = _consumption_sensor(hass, config_entry)
+    unsub = MagicMock()
+    sensor._unsub_refresh = unsub
+    sensor._handle_hass_stop(MagicMock())
+
+    unsub.assert_called_once()
+    assert sensor._unsub_refresh is None
+
+
+async def test_hourly_refresh_invalid_history_option_falls_back_to_start(
+    hass, config_entry
+):
+    """An unrecognized history option is treated as Start instead of failing."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: "invalid",
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    samples = [{"t": top, "counter": 150}]
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=samples)) as reads,
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+        patch("custom_components.smartbox.sensor.async_import_statistics"),
+    ):
+        await sensor._async_hourly_refresh()
+
+    reads.assert_awaited_once()
+    assert sensor._total_energy == 150.0
+    assert sensor._last_sample_t == top
+    schedule.assert_called_once_with()
+
+
+async def test_hourly_refresh_updates_sensor_while_start_import_backs_off(
+    hass, config_entry
+):
+    """A pending Start import in backoff still refreshes the sensor value."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.START,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=("node_1",))
+    sensor._runtime.history.record_failure(
+        sensor._node.node_id, time.monotonic() + 3600, "boom"
+    )
+    sensor._samples_ok = False
+    samples = [{"t": top, "counter": 150}]
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=samples)) as reads,
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+    ):
+        await sensor._async_hourly_refresh()
+
+    reads.assert_awaited_once()
+    assert sensor._samples_ok is True
+    assert sensor._total_energy == 150.0
+    schedule.assert_called_once_with()
+
+
+async def test_hourly_refresh_retries_after_recorder_drain_timeout(hass, config_entry):
+    """A recorder drain deferral keeps the 15-minute retry path."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.AUTO,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    samples = [{"t": top, "counter": 150}]
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=samples)),
+        patch.object(sensor, "_drain_recorder", AsyncMock(return_value=False)),
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+        patch(
+            "custom_components.smartbox.sensor.async_import_statistics"
+        ) as import_stats,
+    ):
+        await sensor._async_hourly_refresh()
+
+    assert sensor._total_energy == 150.0
+    import_stats.assert_not_called()
+    assert sensor._refresh_retries == 1
+    schedule.assert_called_once_with(delay=sensor_mod._REFRESH_RETRY_SECONDS)
+
+
+async def test_hourly_refresh_serializes_entry_nodes(hass, config_entry):
+    """Two nodes in one entry take turns reading samples."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.OFF,
+        },
+    )
+    first = _consumption_sensor(hass, config_entry, pending=())
+    second = _consumption_sensor(hass, config_entry, pending=())
+    second._runtime = first._runtime
+    second.entity_id = "sensor.test_total_consumption_2"
+    active = 0
+    peak = 0
+
+    async def read_samples(*_args, **_kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return [{"t": top, "counter": 150}]
+
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(first, "_get_samples", AsyncMock(side_effect=read_samples)),
+        patch.object(second, "_get_samples", AsyncMock(side_effect=read_samples)),
+        patch.object(first, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(second, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(first, "_schedule_next_refresh"),
+        patch.object(second, "_schedule_next_refresh"),
+    ):
+        await asyncio.gather(
+            first._async_hourly_refresh(),
+            second._async_hourly_refresh(),
+        )
+
+    assert peak == 1
+
+
+async def test_hourly_refresh_logs_and_retries_on_unexpected_error(
+    hass, config_entry, caplog
+):
+    """An unexpected refresh failure is logged and retried."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.AUTO,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    sensor._attr_name = "Total consumption"
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(
+            sensor, "update_statistics", AsyncMock(side_effect=RuntimeError("boom"))
+        ),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+        caplog.at_level(logging.ERROR),
+    ):
+        await sensor._async_hourly_refresh()
+
+    assert "Consumption refresh failed" in caplog.text
+    schedule.assert_called_once_with(delay=sensor_mod._REFRESH_RETRY_SECONDS)
+
+
+async def test_hourly_refresh_resets_retries_after_the_last_attempt(hass, config_entry):
+    """After the bounded retries, the next hourly slot is armed."""
+    top = 1_796_846_400.0
+    now = top + sensor_mod._REFRESH_OFFSET_SECONDS
+    hass.config_entries.async_update_entry(
+        entry=config_entry,
+        options={
+            **config_entry.options,
+            CONF_HISTORY_CONSUMPTION: HistoryConsumptionStatus.AUTO,
+        },
+    )
+    sensor = _consumption_sensor(hass, config_entry, pending=())
+    sensor._refresh_retries = sensor_mod._REFRESH_MAX_RETRIES
+    samples = [{"t": top - 3600, "counter": 140}]
+    with (
+        patch.object(sensor_mod, "time", SimpleNamespace(time=lambda: now)),
+        patch.object(sensor, "_get_samples", AsyncMock(return_value=samples)),
+        patch.object(sensor, "_adjust_short_term_statistics", AsyncMock()),
+        patch.object(sensor, "_schedule_next_refresh") as schedule,
+        patch("custom_components.smartbox.sensor.async_import_statistics"),
+    ):
+        await sensor._async_hourly_refresh()
+
+    assert sensor._refresh_retries == 0
+    schedule.assert_called_once_with()
 
 
 async def test_consumption_value_present_at_setup(
@@ -1597,8 +2094,8 @@ async def test_consumption_value_present_at_setup(
 ):
     """The energy value is read when the entity is added, not at first poll.
 
-    Without ``update_before_add`` the state is ``unknown`` until the first
-    platform poll (15 minutes away), i.e. after every restart.
+    Without ``update_before_add`` the state is ``unknown`` until the next
+    hourly refresh, i.e. after every restart.
     """
     mock_device = (await mock_smartbox.session.get_devices())[0]
     mock_node = (await mock_smartbox.session.get_nodes(mock_device["dev_id"]))[0]
@@ -1971,7 +2468,7 @@ async def test_a_failing_first_import_is_not_retried_on_every_tick(hass, config_
     """The 3-year import backs off after a failure instead of re-reading.
 
     Its ranges are the heaviest reads the integration makes; with the node
-    still pending, a retry on every 15-minute tick would only add load to an
+    still pending, a retry on every hourly refresh would only add load to an
     endpoint that is already failing.
     """
     sensor = _consumption_sensor(hass, config_entry)

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import re
+import secrets
 from typing import TYPE_CHECKING, Any, Final
 
 import aiohttp
@@ -81,6 +82,11 @@ __version__ = "3.3.0"
 
 _LOGGER = logging.getLogger(__name__)
 
+# One random phase per config-entry load spreads the hourly consumption reads
+# across the userbase instead of every installation hitting the vendor at the
+# same UTC minute.
+_CONSUMPTION_REFRESH_JITTER_SECONDS = 15 * 60
+
 # Bundled Lovelace card: served from the integration and auto-loaded by the
 # frontend, so it needs no separate HACS item or Lovelace resource. The file
 # check keeps a build that omits the asset from advertising a module that
@@ -131,6 +137,13 @@ class SmartboxRuntime:
     # The entry data this runtime was built from. A reauth (or any data
     # change) must rebuild the client, so the update listener compares it.
     entry_data: Mapping[str, Any]
+    # One random phase per entry load, shared by every node in the entry.
+    consumption_refresh_jitter: float = 0.0
+    # Serialize the hourly consumption reads of one entry's nodes: the
+    # scheduled refresh bypasses Home Assistant's platform update queue.
+    consumption_refresh_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, compare=False, repr=False
+    )
     # Where platforms publish the entities the domain services act on (the
     # services are registered once for the whole domain and fan out across
     # loaded entries).
@@ -565,6 +578,9 @@ async def _async_build_runtime(
         services=services,
         history=history,
         entry_data=dict(entry.data),
+        consumption_refresh_jitter=(
+            secrets.randbelow(_CONSUMPTION_REFRESH_JITTER_SECONDS * 1000) / 1000.0
+        ),
     )
 
 

@@ -68,7 +68,7 @@
           "timedelta_update_power": "Delta für Aktualisierung der Leistungs-Entität (in Sek.)"
         },
         "data_description": {
-          "history_consumption": "Verbrauchsverlauf: Start importiert einmalig die letzten drei Jahre; Auto aktualisiert die letzten 24 Stunden alle 15 Minuten; Aus hält nur den Sensorwert aktuell, ohne Statistiken.",
+          "history_consumption": "Verbrauchsverlauf: Start importiert einmalig die letzten drei Jahre und läuft danach als Auto weiter; Auto aktualisiert die letzten 24 Stunden stündlich; Aus aktualisiert nur den Sensorwert und beendet den Verlaufsimport und das 24-Stunden-Backfill der Integration. Vorhandene Statistiken bleiben erhalten.",
           "timedelta_update_power": "Zeitabstand zwischen den Versuchen, die Leistungs-Entität für pmo zu aktualisieren"
         }
       }

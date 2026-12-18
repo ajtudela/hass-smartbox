@@ -68,7 +68,7 @@
           "timedelta_update_power": "Delta para actualizar entidad de potencia (en seg)"
         },
         "data_description": {
-          "history_consumption": "Historial de consumo: Inicio importa una vez los últimos tres años; Auto actualiza las últimas 24 horas cada 15 minutos; Apagado mantiene el valor del sensor al día sin estadísticas.",
+          "history_consumption": "Historial de consumo: Inicio importa una vez los últimos tres años y después continúa como Auto; Auto actualiza las últimas 24 horas cada hora; Apagado actualiza solo el valor del sensor y detiene la importación del historial y la recarga de 24 horas de la integración. Las estadísticas existentes se conservan.",
           "timedelta_update_power": "Delta entre intentos de actualizar la entidad de energía para pmo"
         }
       }

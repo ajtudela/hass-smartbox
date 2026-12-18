@@ -211,7 +211,7 @@
           "timedelta_update_power": "Delta for update power entity (in sec)"
         },
         "data_description": {
-          "history_consumption": "Consumption history: Start imports the last three years once; Auto refreshes the last 24 hours every 15 minutes; Off keeps the sensor value current without statistics.",
+          "history_consumption": "Consumption history: Start imports the last three years once and then continues as Auto; Auto refreshes the last 24 hours hourly; Off updates only the sensor value and stops the integration's history import and 24-hour backfill. Existing statistics are kept.",
           "timedelta_update_power": "Delta between attempts to update the power entity for pmo"
         }
       }

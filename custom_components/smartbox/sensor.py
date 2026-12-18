@@ -1,14 +1,15 @@
 """Support for Smartbox sensor entities.
 
 Entities read state through the adapter's accessors over ``runtime.session``
-and update via the shared ``EngineChangeFanOut``. Two poll instead, because
-their reads are on-demand REST calls rather than pushed frames: the PMO power
-sensor (``get_node_power``) and the box RTC clock-drift sensor
-(``get_rtc_time``).
+and update via the shared ``EngineChangeFanOut``. The PMO power sensor and the
+box RTC clock-drift sensor schedule their own REST polls (``get_node_power``,
+``get_rtc_time``), because those reads are on-demand calls rather than pushed
+frames. The total-consumption sensor schedules one hourly
+``get_node_samples`` read after the vendor's blind window.
 
 The consumption-history statistics machinery (a first-setup 3-year import plus
-a 15-minute last-day backfill into the recorder) reads its samples through the
-client's ``get_node_samples``.
+an hourly last-day backfill into the recorder) shares that hourly samples
+read.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import (
     ATTR_LOCKED,
+    EVENT_HOMEASSISTANT_STOP,
     PERCENTAGE,
     EntityCategory,
     UnitOfEnergy,
@@ -46,7 +48,7 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
-from homeassistant.core import callback
+from homeassistant.core import Event, callback
 from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_time_interval,
@@ -121,19 +123,22 @@ HALF_HOURLY_SLOTS = 48
 
 _MINUTES_PER_DAY = 24 * 60
 
-# Every energy sensor shares SCAN_INTERVAL, so a multi-node account would fire
-# one REST samples read per node at the same instant. Queue them: the vendor
-# API and the recorder then see a short series instead of a burst.
+# On-demand platform updates are queued (PARALLEL_UPDATES=1) so a multi-node
+# account does not fire a burst of REST samples reads at manual refresh time.
 PARALLEL_UPDATES = 1
 
-# Platform poll interval for the entities that use HA polling - the energy
-# sensor is the only one. Without it the sensor domain default (30 s) applies,
-# and the slow samples read plus its recorder query run 30x more often.
-SCAN_INTERVAL = timedelta(minutes=15)
+# The vendor publishes the cumulative counter hourly; rows can appear early,
+# but the observed tail reaches about 20 minutes after the hour. One coordinated
+# read in the :20-:35 window serves both the sensor value and the last-day
+# statistics upsert; a late row or a failed read retries after 15 minutes,
+# bounded before the next hourly tick.
+_REFRESH_OFFSET_SECONDS = 20 * 60
+_REFRESH_RETRY_SECONDS = 15 * 60
+_REFRESH_MAX_RETRIES = 2
 
 # Retry spacing for a FAILING first-setup import: its three year-range reads
 # are the heaviest REST calls the integration makes, so a broken endpoint is
-# not re-hammered on every 15-minute tick. The gap doubles per consecutive
+# not re-hammered on every refresh. The gap doubles per consecutive
 # failure and caps out; any success resets it.
 _IMPORT_RETRY_BASE_SECONDS = 15 * 60.0
 _IMPORT_RETRY_MAX_SECONDS = 6 * 60 * 60.0
@@ -142,6 +147,15 @@ _IMPORT_RETRY_MAX_SECONDS = 6 * 60 * 60.0
 def _sample_counter(row: Mapping[str, Any]) -> float | None:
     """Return a row's cumulative Wh counter."""
     return sample_counter_value(row)
+
+
+def _next_consumption_refresh(now: float, jitter: float = 0.0) -> float:
+    """Return the next UTC top-of-hour plus the blind-window offset and jitter."""
+    top = now - (now % 3600.0)
+    deadline = top + _REFRESH_OFFSET_SECONDS + jitter
+    if deadline <= now:
+        deadline += 3600.0
+    return deadline
 
 
 def _usable_sample_rows(rows: object, entity_id: str | None) -> list[dict[str, float]]:
@@ -270,7 +284,7 @@ def _build_node_sensors(
             (
                 [TotalConsumptionSensor(node, entry, runtime, fanout)],
                 # The energy value is entity-local, so without this fetch it
-                # stays unknown until the first 15-minute poll.
+                # stays unknown until the next hourly refresh.
                 True,
             )
         )
@@ -617,7 +631,6 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
     device_class = SensorDeviceClass.ENERGY
     native_unit_of_measurement = UnitOfEnergy.WATT_HOUR
     state_class = SensorStateClass.TOTAL_INCREASING
-    _attr_should_poll = True
 
     def __init__(
         self,
@@ -631,6 +644,12 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         self._total_energy: float | None = None
         self._samples_ok = True
         self._backfill_failures = 0
+        self._last_sample_t: float | None = None
+        self._refresh_retries = 0
+        self._refresh_stopped = False
+        self._refresh_target_top: float | None = None
+        self._unsub_refresh: Callable[[], None] | None = None
+        self._statistics_lock = asyncio.Lock()
 
     @property
     def available(self) -> bool:
@@ -648,7 +667,7 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         """Fetch the node's samples, keeping only usable rows.
 
         A row needs a numeric ``t`` and ``counter``; malformed rows are
-        dropped here, once, so a single bad row cannot kill the 15-minute
+        dropped here, once, so a single bad row cannot kill the hourly
         statistics job (or the entity add) for the life of the runtime.
         """
         ref = NodeRef(self._node.node_type, str(self._node.addr))
@@ -670,10 +689,101 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
             self._samples_ok = False
             return
         self._samples_ok = True
-        if samples:
-            latest = max(samples, key=lambda row: row["t"])
-            self._total_energy = float(latest["counter"])
+        self._apply_samples(samples)
         await self._adjust_short_term_statistics()
+
+    def _apply_samples(self, samples: list[dict[str, Any]]) -> None:
+        """Apply the newest sample to the sensor value and refresh marker."""
+        if not samples:
+            return
+        latest = max(samples, key=lambda row: row["t"])
+        self._total_energy = float(latest["counter"])
+        self._last_sample_t = float(latest["t"])
+
+    @callback
+    def _cancel_refresh(self) -> None:
+        """Cancel the pending hourly refresh timer."""
+        if self._unsub_refresh is not None:
+            self._unsub_refresh()
+            self._unsub_refresh = None
+
+    @callback
+    def _stop_refresh(self) -> None:
+        """Stop rescheduling after the entity is removed."""
+        self._refresh_stopped = True
+        self._cancel_refresh()
+
+    @callback
+    def _handle_hass_stop(self, _event: Event) -> None:
+        """Cancel the pending refresh when Home Assistant stops."""
+        self._cancel_refresh()
+
+    @callback
+    def _schedule_next_refresh(self, *, delay: float | None = None) -> None:
+        """Arm the next hourly refresh or a bounded retry."""
+        if self._refresh_stopped:
+            return
+        self._cancel_refresh()
+        now = time.time()
+        if delay is None:
+            deadline = _next_consumption_refresh(
+                now, self._runtime.consumption_refresh_jitter
+            )
+            self._refresh_target_top = deadline - (deadline % 3600.0)
+        else:
+            deadline = now + delay
+            if self._refresh_target_top is None:
+                self._refresh_target_top = deadline - (deadline % 3600.0)
+        self._unsub_refresh = async_track_point_in_time(
+            self.hass,
+            self._async_hourly_refresh,
+            dt_util.utc_from_timestamp(max(deadline, now + 1.0)),
+        )
+
+    async def _async_hourly_refresh(self, _now: datetime | None = None) -> None:
+        """Read samples once after the hourly blind window and reschedule."""
+        self._cancel_refresh()
+        if self._refresh_stopped:
+            return
+        fresh = False
+        deferred = False
+        try:
+            status = self._history_status()
+            async with self._runtime.consumption_refresh_lock:
+                if (
+                    status is HistoryConsumptionStatus.OFF
+                    or self._recorder() is None
+                    or self._first_import_is_deferred(status)
+                ):
+                    await self.async_update()
+                else:
+                    deferred = await self.update_statistics()
+                    await self._adjust_short_term_statistics()
+            now = time.time()
+            expected = (
+                self._refresh_target_top
+                if self._refresh_target_top is not None
+                else now - (now % 3600.0)
+            )
+            fresh = (
+                self._samples_ok
+                and self._last_sample_t is not None
+                and self._last_sample_t >= expected - 1.0
+                and not deferred
+            )
+        except Exception:
+            _LOGGER.exception("Consumption refresh failed for %s", self.name)
+        if not self._refresh_stopped:
+            self.async_write_ha_state()
+        if fresh:
+            self._refresh_retries = 0
+            self._schedule_next_refresh()
+        elif self._refresh_retries < _REFRESH_MAX_RETRIES:
+            self._refresh_retries += 1
+            self._schedule_next_refresh(delay=_REFRESH_RETRY_SECONDS)
+        else:
+            self._refresh_retries = 0
+            self._schedule_next_refresh()
 
     async def async_added_to_hass(self) -> None:
         """When added to hass."""
@@ -684,20 +794,23 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         # config entry's setup open for that whole time. A failure must not
         # escape either: an exception out of ``async_added_to_hass`` leaves the
         # entity in HA's ADDING state, so it never writes a state and never
-        # registers the interval. The task is entry-tracked, so unload cancels
+        # registers the refresh. The task is entry-tracked, so unload cancels
         # it instead of letting it fetch against a torn-down runtime.
         self._entry.async_create_background_task(
             self.hass,
             self._async_initial_import(),
             name=f"Smartbox history import - {self.name}",
         )
+        self._schedule_next_refresh(
+            delay=None if self._samples_ok else _REFRESH_RETRY_SECONDS
+        )
+        self.async_on_remove(self._stop_refresh)
+        # async_track_point_in_time does not honor HassJob.cancel_on_shutdown
+        # (the loop timer holds the wrapper object), so cancel pending
+        # refreshes explicitly when Home Assistant stops.
         self.async_on_remove(
-            async_track_time_interval(
-                self.hass,
-                self.update_statistics,
-                timedelta(minutes=15),
-                name=f"Update statistics - {self.name}",
-                cancel_on_shutdown=True,
+            self.hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STOP, self._handle_hass_stop
             )
         )
 
@@ -709,10 +822,14 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         except SmartboxError:
             self._samples_ok = False
             _LOGGER.warning(
-                "Initial statistics import failed for %s; the 15-minute "
-                "backfill will retry",
+                "Initial statistics import failed for %s; retrying after %gs",
                 self.name,
+                _REFRESH_RETRY_SECONDS,
             )
+        if not self._samples_ok:
+            self._schedule_next_refresh(delay=_REFRESH_RETRY_SECONDS)
+        if not self._refresh_stopped:
+            self.async_write_ha_state()
 
     async def _adjust_short_term_statistics(self) -> None:
         """Adjust the short term statistics for the sensor."""
@@ -747,17 +864,35 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
                     adjustment_unit=self.native_unit_of_measurement,
                 )
 
-    async def update_statistics(  # noqa: C901 - one statistics job
-        self,
-        *args: object,  # noqa: ARG002
-        **kwargs: object,  # noqa: ARG002
-    ) -> None:
-        """Update statistics from samples."""
-        history_status = HistoryConsumptionStatus(
-            self._entry.options.get(
-                CONF_HISTORY_CONSUMPTION, HistoryConsumptionStatus.START
+    async def update_statistics(self) -> bool:
+        """Serialize one statistics pass; True means a retry is needed."""
+        async with self._statistics_lock:
+            return await self._update_statistics()
+
+    def _history_status(self) -> HistoryConsumptionStatus:
+        """Return the configured history mode, treating unknown values as Start."""
+        try:
+            return HistoryConsumptionStatus(
+                self._entry.options.get(
+                    CONF_HISTORY_CONSUMPTION, HistoryConsumptionStatus.START
+                )
             )
+        except TypeError, ValueError:
+            return HistoryConsumptionStatus.START
+
+    def _first_import_is_deferred(self, status: HistoryConsumptionStatus) -> bool:
+        """Whether a pending Start import is inside its failure backoff."""
+        if status is not HistoryConsumptionStatus.START:
+            return False
+        node_key = self._node.node_id
+        history = self._runtime.history
+        return history.pending(node_key) and timing.monotonic() < history.retry_at(
+            node_key
         )
+
+    async def _update_statistics(self) -> bool:  # noqa: C901 - one statistics job
+        """Update statistics from samples; True means a retry is needed."""
+        history_status = self._history_status()
         history = self._runtime.history
         first_import = history_status == HistoryConsumptionStatus.START and (
             history.pending(self._node.node_id)
@@ -772,7 +907,7 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
                 self._node.node_id
             ):
                 self._defer_first_import("recorder unavailable")
-            return
+            return False
         if first_import:
             try:
                 samples_data = await self._first_import_samples()
@@ -780,16 +915,17 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
                 # A failed first-setup read is reported as unavailable, not
                 # an unhandled interval job; the retry backoff is armed.
                 self._samples_ok = False
-                return
+                return False
             if samples_data is None:
-                return
+                return False
         elif history_status != HistoryConsumptionStatus.OFF:
             samples_data = await self._backfill_samples()
             if samples_data is None:
-                return
+                return False
         else:
             samples_data = []
 
+        self._apply_samples(samples_data)
         statistics = self._statistics_rows(samples_data)
         if statistics:
             # Let the recorder drain its startup compile before queuing the
@@ -798,10 +934,11 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
             # hits the statistics primary key. A busy/unloading recorder must
             # not pin the entity job: defer this tick and retry later.
             if not await self._drain_recorder(recorder):
-                return
+                return True
             self._import_statistics(statistics)
         if first_import and history.complete(self._node.node_id):
             self._flip_history_option()
+        return False
 
     async def _drain_recorder(self, recorder: Recorder) -> bool:
         """Wait for the recorder queue briefly; False means retry next tick."""
@@ -826,7 +963,7 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         The ledger lives on :class:`HistoryImport`, so config-entry
         diagnostics can show which nodes are stuck and why. The warning is
         rate-limited: the first failure and then one per hour of consecutive
-        failures, because the interval job retries every 15 minutes.
+        failures, because the refresh retries after the blind window.
         """
         history = self._runtime.history
         node_key = self._node.node_id
@@ -852,7 +989,7 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
         if timing.monotonic() < history.retry_at(node_key):
             # A failing endpoint keeps its growing gap: the ranges are heavy,
             # and the pending flag means the next attempt resumes from
-            # scratch, so retrying on every tick only adds load.
+            # scratch, so retrying on every refresh only adds load.
             return None
         samples_data: list[dict[str, Any]] = []
         try:
@@ -881,7 +1018,7 @@ class TotalConsumptionSensor(SmartboxNodeSensorEntity):
             # A transient read failure must not escape the interval job or
             # leave a stale value rendering as available. One warning per
             # hour of consecutive failures keeps a persistent outage visible
-            # without one log line per 15-minute tick.
+            # without one log line per refresh.
             self._samples_ok = False
             self._backfill_failures += 1
             if self._backfill_failures == 1 or self._backfill_failures % 4 == 0:
