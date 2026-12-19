@@ -9,7 +9,7 @@ rules:
     comment: The three domain services are registered after platform setup and removed with the last loaded entry.
   appropriate-polling:
     status: done
-    comment: Consumption polls every 15 minutes, the PMO power sensor every 60 seconds (option) and the RTC drift every 5 minutes; README documents the intervals.
+    comment: Consumption reads once an hour after the vendor's blind window (bounded 15-minute retries), the PMO power sensor every 60 seconds (option) and the RTC drift every 5 minutes; README documents the intervals.
   brands:
     status: todo
     comment: A local brand/icon.png exists; the brand logo and the brands-repository entry are still missing.
@@ -57,13 +57,12 @@ rules:
   parallel-updates:
     status: done
     comment: >-
-      sensor is 1: every energy sensor shares SCAN_INTERVAL, so a multi-node
-      account would open one REST samples read per node at the same instant and
-      the platform queue keeps that out of a burst. The push-only platforms are
-      0: climate, number, select and switch send actions over the single
-      ws_user connection, whose frames are already ordered, and the engine
-      serializes writes per node, so an extra queue would only add scene
-      latency; binary_sensor has no updates or actions.
+      manual updates for the consumption sensor are queued per platform
+      (sensor is 1); its hourly refresh makes one samples read per node. The
+      push-only platforms are 0: climate, number, select and switch send
+      actions over the single ws_user connection, whose frames are already
+      ordered, and the engine serializes writes per node, so an extra queue
+      would only add scene latency; binary_sensor has no updates or actions.
   reauthentication-flow: done
   test-coverage:
     status: done
@@ -91,10 +90,10 @@ rules:
   docs-known-limitations:
     status: done
     comment: >-
-      README "Known limitations" gathers the cloud dependency, socket_io
-      accounts, consumption lag, polling intervals, write confirmation,
-      capability gates, membership cleanup, vendor-app pairing, the
-      unverified Tevolve login and the Home Assistant floor.
+      README "Known limitations" gathers the cloud dependency, consumption
+      lag, polling intervals, write confirmation, capability gates, membership
+      cleanup, vendor-app pairing, the unverified Tevolve login and the Home
+      Assistant floor.
   docs-supported-devices: done
   docs-supported-functions: done
   docs-troubleshooting: done

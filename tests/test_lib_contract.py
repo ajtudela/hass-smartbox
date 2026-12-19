@@ -95,7 +95,7 @@ def test_reseller_table_values_pinned() -> None:
     assert resellers["api-lhz"].serial_id == 2
     assert resellers["api-ehc"].name == "Electric Heating Company"
     assert resellers["api-ehc"].serial_id == 3
-    assert resellers["api-ehc"].api_host == "api-ehc.helki.com"
+    assert resellers["api-ehc"].api_host == "users-api.helki.com"
     assert resellers["api-climastar"].name == "Climastar"
     assert resellers["api-climastar"].serial_id == 5
     assert resellers["api-perry"].name == "Perry"

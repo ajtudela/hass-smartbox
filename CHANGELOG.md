@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.3.1 (2026-12-19)
+
+### Changed
+
+- The total-consumption sensor and the 24-hour statistics backfill now share one hourly read in the :20-:35 window
+  after the hour, once the vendor's sample tail has cleared. Each config entry picks one random phase at load (up to
+  15 minutes) and reuses it for all its nodes, so installations spread across the window instead of hitting the
+  vendor together. A late hour or a failed read retries after 15 minutes, bounded before the next hourly tick and
+  keeping the original target hour across an hour boundary. This replaces the 15-minute sensor poll and the separate
+  15-minute statistics backfill, cutting `/samples` calls per node from eight per hour to one normally. Manual
+  `update_entity` still reads on demand.
+- The integration now requires `smartbox>=3.3.1,<3.4.0`, aligning EHC with the vendor's 2.69.2 `ws_user` app on the
+  shared `users-api.helki.com` host instead of the legacy `api-ehc.helki.com` host. EHC's legacy `socket.io` app is
+  retired; `ws_user` is its current transport.
+
+### Dependencies
+
+- Refreshed the toolchain lock with `mypy` 2.5.0, `ruff` 0.17.8, `tox` 4.70.0,
+  `types-python-dateutil` 2026.12.18 and `smartbox` 3.3.1.
+
 ## 3.3.0 (2026-12-14)
 
 A feature release adding thermostat support, storage telemetry and controller-specific controls across the heater,

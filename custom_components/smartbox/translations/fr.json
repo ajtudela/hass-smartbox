@@ -68,7 +68,7 @@
           "timedelta_update_power": "Délai de récupération des données de puissance (in sec)"
         },
         "data_description": {
-          "history_consumption": "Historique de consommation : Start importe une fois les trois dernières années ; Auto actualise les dernières 24 heures toutes les 15 minutes ; Off garde la valeur du capteur à jour sans statistiques.",
+          "history_consumption": "Historique de consommation : Start importe une fois les trois dernières années puis continue comme Auto ; Auto actualise les dernières 24 heures toutes les heures ; Off actualise uniquement la valeur du capteur et arrête l'import de l'historique et le rattrapage sur 24 heures de l'intégration. Les statistiques existantes sont conservées.",
           "timedelta_update_power": "Temps entre deux récupération de la puissance de l'entité"
         }
       }
@@ -497,7 +497,7 @@
   "issues": {
     "ws_user_flapping": {
       "title": "Le point de connexion websocket Smartbox disparaît sans cesse",
-      "description": "Le point de connexion ws_user continue d'être rejeté ou de disparaître ({error}). L'intégration le resonde avec un backoff plafonné, de sorte qu'un backend qui redevient disponible est repris sans rechargement. Si le point de connexion ne revient jamais, l'hôte ne sert peut-être pas ws_user (vérifiez le menu Version de l'application du vendeur) ; cette version ne prend pas en charge les hôtes socket_io uniquement."
+      "description": "Le point de connexion ws_user continue d'être rejeté ou de disparaître ({error}). L'intégration le resonde avec un backoff plafonné, de sorte qu'un backend qui redevient disponible est repris sans rechargement. Si le point de connexion ne revient jamais, l'hôte ne sert peut-être pas ws_user (vérifiez le menu Version de l'application du vendeur)."
     },
     "node_added": {
       "title": "Nouveaux radiateurs Smartbox détectés",

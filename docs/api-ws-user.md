@@ -1,6 +1,6 @@
 # `ws_user` API contract (`api-ws-user.md`)
 
-The API surface the CURRENT vendor apps use, in one document: the per-user `ws_user` websocket transport plus the REST endpoints the web and mobile clients call. `socket_io` is out of scope; the integration does not support it.
+The API surface the CURRENT vendor apps use, in one document: the per-user `ws_user` websocket transport plus the REST endpoints the web and mobile clients call.
 
 Purpose: the alignment reference for the HA integration, which speaks `ws_user` only. Review the code against §1–§3 and work through the checklist in §4. Written to be usable standalone next to the integration's own copy of `api-contract.md`.
 
@@ -29,10 +29,10 @@ Companion docs: `api-contract.md` (full contract and open questions), `api-endpo
 
 - ONE socket serves the whole ACCOUNT — every home and every device of the user `[app mobile 2.40.4 app.js@1452270]` `[app web@1125284]` `[code ws_user.py:1-19]`.
 - URL shape: `wss://{host}:443/api/v2/ws_user?token=<urlencoded access token>&user_id=<uid>`
-  - `host` is the app's build-time API endpoint. The integration uses the reseller row's `api_host`: `users-api.helki.com` for most keys, `api-elnur.helki.com` for Elnur. The 2026-11-25 re-audit found thirteen SPA bundles on the shared host and Elnur on its own; ws_user is served on both `[app mobile 2.40.4 vendors.js@1561267]` `[live 2026-10-02, api-lhz]`.
+  - `host` is the app's build-time API endpoint. The integration uses the reseller row's `api_host`: `users-api.helki.com` for most keys and `api-elnur.helki.com` for Elnur. The 2026-11-25 audit found thirteen SPA bundles on the shared host and Elnur on its own; the 2026-12-18 EHC 2.69.2 app embeds `users-api.helki.com` and its reseller row dials the shared host too (the earlier 3.3.0 user confirmation was against the legacy `api-ehc.helki.com` row host, issue #86). ws_user is served on these hosts `[app mobile 2.40.4 vendors.js@1561267]` `[live 2026-10-02, api-lhz]`.
   - `user_id` is the `userId` claim of the access token — both apps read it from the JWT `[app mobile 2.40.4 app.js@1452270]` `[code ws_user.py:109-133]`.
   - The token is fetched FRESH for every connect (the apps call their bearer-token getter inside the URL builder) `[app mobile 2.40.4 app.js@1452270]`.
-- Public web-app audit (2026-11-25): fourteen public SPA builds ship the `ws_user` client. Thirteen are built against `https://users-api.helki.com`: Helki, Lucht LHZ, Climastar, Perry, Valderoma, iHeat Control, HJM, Electrorad, Haverland, Tevolve, Ducaheat, Technotherm and SmartControl. Elnur is the exception: its current bundle sets `VUE_APP_API_ENDPOINT=https://api-elnur.helki.com` and contains no `users-api` string. The EHC public app remains the 19.3 MB legacy `app.js` (`HelkiFront` 1.416.4-1) with `socket.io` and no `ws_user`/`users-api` on `api-ehc.helki.com`. Electrorad migrated to the SPA + `users-api` + `ws_user` on 2026-11-06; its root `/app.js` is still served but unused (2025-11-11). An unauthenticated `GET`/upgrade to `/api/v2/ws_user` is not a capability test: `api-elnur` returned 401, while `users-api` and `api-ehc` returned 404; the config-flow one-shot check with a real account remains authoritative.
+- Public web-app audit (2026-11-25, updated 2026-12-18): fifteen public SPA builds use the `ws_user` client (the 2026-11-25 audit found fourteen; the 2026-12-18 refresh added EHC). Thirteen are built against `https://users-api.helki.com`: Helki, Lucht LHZ, Climastar, Perry, Valderoma, iHeat Control, HJM, Electrorad, Haverland, Tevolve, Ducaheat, Technotherm and SmartControl. Elnur is the exception: its current bundle sets `VUE_APP_API_ENDPOINT=https://api-elnur.helki.com` and contains no `users-api` string. EHC's 2.69.2 SPA embeds `VUE_APP_SERIAL_ID: "3"` and `VUE_APP_API_ENDPOINT: "https://users-api.helki.com"`; a user confirmed an EHC account works with hass-smartbox 3.3.0 (issue #86, 2026-12-18). Electrorad uses the SPA + `users-api` + `ws_user` build (2026-11-06); its root `/app.js` is still served but unused (2025-11-11). An unauthenticated `GET`/upgrade to `/api/v2/ws_user` is not a capability test: `api-elnur` returned 401, while `users-api` and `api-ehc` returned 404; the config-flow one-shot check with a real account remains authoritative.
 - Handshake semantics `[live 2026-10-02]`:
   - expired / invalid token → HTTP 401; a fresh token per connect is load-bearing;
   - 404/410 → the host does not serve ws_user (transport policy: deterministic rejections only, `api-contract.md` §4.2);
@@ -200,8 +200,8 @@ are E44. None of these is a device-control row.
 Each brand's frontend fetches a static capability file from
 `https://<frontend-host>/client-data/<serial>/capabilities.json`
 (fetched 2026-11-25 on every vendor host; Elnur serves it from
-`https://resources.heatingcontrol.eu/client-data/7/`, and legacy EHC serves
-it at `client-data/3/` while also embedding the config in `app.js`). It is
+`https://resources.heatingcontrol.eu/client-data/7/`, and EHC serves
+it at `client-data/3/` (fetched 2026-11-25; its 2.69.2 SPA fetches it like the other apps). It is
 an **app surface**, not the wire contract: it tells the add-device flow which
 product categories the brand offers and which optional app features it
 enables.
@@ -235,7 +235,7 @@ so it cannot be distinguished from an ordinary heater by PID alone. The
 device model text keeps the wire address for diagnostics, and the firmware
 version is shown as the device software version.
 
-Current builds fetched: Helki 2.55.0; Lucht LHZ, Climastar, Valderoma, iHeat, HJM, Haverland and Technotherm 2.49.4; Perry 2.52.1; Electrorad 2.52.0; SmartControl 2.47.0. Elnur 3.7.0 and Tevolve/Ducaheat 2.8.8 are separate frontend lines; EHC 1.416.4-1 remains the legacy socket.io app.
+Current builds fetched: Helki 2.55.0; Lucht LHZ, Climastar, Valderoma, iHeat, HJM, Haverland and Technotherm 2.49.4; Perry 2.52.1; Electrorad 2.52.0; SmartControl 2.47.0; EHC 2.69.2 (2026-12-18). Elnur 3.7.0 and Tevolve/Ducaheat 2.8.8 are separate frontend lines.
 
 The per-tenant values are fetched at runtime, not embedded in the JS bundle:
 `appParameters.json`, `capabilities.json`, `nodeParameters.json`,
@@ -243,9 +243,7 @@ The per-tenant values are fetched at runtime, not embedded in the JS bundle:
 `i18n/<serial>/<lang>.json`. A headless load of the Helki app confirms exactly
 these requests at startup. Elnur is the exception: it fetches the same files
 from `https://resources.heatingcontrol.eu/client-data/7/`, not from its SPA
-host. EHC embeds its `window.CONFIG.clientData` in `app.js` and also serves
-the same `client-data/3/*.json` files; its legacy transport is recorded
-without decoding its API. Ducaheat's `appParameters.json`
+host. EHC serves the same `client-data/3/*.json` files (its 2.69.2 SPA fetches them like the other apps). Ducaheat's `appParameters.json`
 reports the Tevolve title and frontend host while the bundle is the
 Ducaheat/ducasa build. Helki 2.55.0 additionally calls
 `GET /api/v2/user/feature-flags`, which returns `{floorPlan, chatBot}` (both
@@ -402,7 +400,7 @@ Status lines as of 2026-10-18 (this integration's alignment pass; the deliberate
 4. **Update frames**: `{devid, data:{path, body}}` nesting; frames require path+body; frames for unknown dev ids are dropped. — **Status: aligned** (an empty body is ignored, and a frame for an unknown node is dropped too).
 5. **Routing**: the §1.4 table — in particular `/mgr/nodes` (per-`addr` merge, install/removal visibility), `/pmo_system`, `/mgr/discovery`, `/geo_data`, `/mgr/away_status`. — **Status: aligned for the consumed slots** (`connected`, `away_status`, `htr_system/power_limit`, node `status`/`setup`/`prog`/`version`, `/mgr/nodes` membership); the node `power_limit` write endpoint is consumed (number + no-limit switch pair on nodes whose setup carries the key); the remaining unread device paths are ignored by policy (`api-contract.md` §6.6).
 6. **Power-limit dual copies**: `htr_system.power_limit.power_limit` (string) vs `htr_system.setup.power_limit` (int); frames on both paths; coercion to one numeric slot; empty-object + `0` means unlimited. — **Status: aligned** (both body forms and the setup frame's int copy land in the one numeric slot; the client-posted `"0"` clear is live-verified `[live 2026-10-18]`).
-7. **`/htr_system/setup` frames**: the server pushes them; the apps do not route them — decide and document the consumer's policy (the lib coerces into the same int slot). — **Status: decided + implemented** (the frame's `power_limit` key feeds the same numeric slot: the "0" clear pushes ONLY this frame `[live 2026-10-18]`, so ignoring it would miss an externally-cleared limit; the frame's other keys are unread; `api-contract.md` §7 item 15).
+7. **`/htr_system/setup` frames**: the server pushes them; the apps do not route them — decide and document the consumer's policy (the lib coerces into the same int slot). — **Status: decided + implemented** (the frame's `power_limit` key feeds the same numeric slot: the "0" clear pushes ONLY this frame `[live 2026-10-18]`, so ignoring it would miss an externally-cleared limit; the frame's other keys are unread; `api-contract.md` §7 item 14).
 8. **Version frames**: app regex matches 3-letter types only; decide whether `htr_mod` version frames are handled defensively. — **Status: aligned** (version frames are stored for any node type whose node the snapshot holds, `htr_mod` included).
 9. **Liveness**: consumer-side heartbeat required (apps have none); multi-minute silence is normal and must not be treated as failure. — **Status: aligned** (60 s heartbeat; a 10 s connect watchdog; a 45 min silence teardown, `api-contract.md` §4.1/§6.5).
 10. **Reconnect**: token-`exp` close (1006) → fresh-token reconnect; budget/jitter policy documented as a deliberate choice vs the apps' `5 attempts / 30 s`; permanent-failure state has no automatic retry in the apps. — **Status: aligned on the cut and the base policy**; the budget stays a documented deliberate divergence (10 attempts per cycle, endless re-probe with a repair issue, `api-contract.md` §4.1/§9).

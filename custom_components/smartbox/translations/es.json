@@ -68,7 +68,7 @@
           "timedelta_update_power": "Delta para actualizar entidad de potencia (en seg)"
         },
         "data_description": {
-          "history_consumption": "Historial de consumo: Inicio importa una vez los últimos tres años; Auto actualiza las últimas 24 horas cada 15 minutos; Apagado mantiene el valor del sensor al día sin estadísticas.",
+          "history_consumption": "Historial de consumo: Inicio importa una vez los últimos tres años y después continúa como Auto; Auto actualiza las últimas 24 horas cada hora; Apagado actualiza solo el valor del sensor y detiene la importación del historial y la recarga de 24 horas de la integración. Las estadísticas existentes se conservan.",
           "timedelta_update_power": "Delta entre intentos de actualizar la entidad de energía para pmo"
         }
       }
@@ -497,7 +497,7 @@
   "issues": {
     "ws_user_flapping": {
       "title": "El punto de conexión websocket de Smartbox desaparece repetidamente",
-      "description": "El punto de conexión ws_user sigue rechazando o desapareciendo ({error}). La integración lo vuelve a sondear con un retroceso limitado, por lo que un backend que vuelva a funcionar se detecta sin recargar. Si el punto de conexión nunca vuelve, puede que el host no sirva ws_user (consulta el menú Versión de la app del fabricante); esta versión no admite hosts solo socket_io."
+      "description": "El punto de conexión ws_user sigue rechazando o desapareciendo ({error}). La integración lo vuelve a sondear con un retroceso limitado, por lo que un backend que vuelva a funcionar se detecta sin recargar. Si el punto de conexión nunca vuelve, puede que el host no sirva ws_user (consulta el menú Versión de la app del fabricante)."
     },
     "node_added": {
       "title": "Se han detectado nuevos calefactores Smartbox",

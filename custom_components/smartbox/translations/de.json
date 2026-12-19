@@ -68,7 +68,7 @@
           "timedelta_update_power": "Delta für Aktualisierung der Leistungs-Entität (in Sek.)"
         },
         "data_description": {
-          "history_consumption": "Verbrauchsverlauf: Start importiert einmalig die letzten drei Jahre; Auto aktualisiert die letzten 24 Stunden alle 15 Minuten; Aus hält nur den Sensorwert aktuell, ohne Statistiken.",
+          "history_consumption": "Verbrauchsverlauf: Start importiert einmalig die letzten drei Jahre und läuft danach als Auto weiter; Auto aktualisiert die letzten 24 Stunden stündlich; Aus aktualisiert nur den Sensorwert und beendet den Verlaufsimport und das 24-Stunden-Backfill der Integration. Vorhandene Statistiken bleiben erhalten.",
           "timedelta_update_power": "Zeitabstand zwischen den Versuchen, die Leistungs-Entität für pmo zu aktualisieren"
         }
       }
@@ -497,7 +497,7 @@
   "issues": {
     "ws_user_flapping": {
       "title": "Der Smartbox-Websocket-Endpunkt verschwindet immer wieder",
-      "description": "Der ws_user-Endpunkt wird weiterhin abgelehnt oder verschwindet ({error}). Die Integration prüft ihn mit begrenztem Backoff erneut, sodass ein wieder erreichbares Backend ohne Neuladen übernommen wird. Kommt der Endpunkt nie zurück, stellt der Host ws_user möglicherweise nicht bereit (prüfe das Version-Menü der Hersteller-App); diese Version unterstützt keine reinen socket_io-Hosts."
+      "description": "Der ws_user-Endpunkt wird weiterhin abgelehnt oder verschwindet ({error}). Die Integration prüft ihn mit begrenztem Backoff erneut, sodass ein wieder erreichbares Backend ohne Neuladen übernommen wird. Kommt der Endpunkt nie zurück, stellt der Host ws_user möglicherweise nicht bereit (prüfe das Version-Menü der Hersteller-App)."
     },
     "node_added": {
       "title": "Neue Smartbox-Heizgeräte erkannt",
